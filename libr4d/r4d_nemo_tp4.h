@@ -109,7 +109,7 @@ extern "C" int r4d_rad_nemo_tp4_index_store(const RadArgs* a, RadStream s) {
     const RadTensor& sm = a->t[2];
     const RadTensor& local = a->t[8];
     const long rows = sm.shape[0];
-    if (!sm.data || !local.data || rows < 1 || rows > 65535 ||
+    if (!sm.data || !local.data || rows < 1 || rows > INT_MAX - 3 ||
         !i32_vector(sm, rows) || !i32_vector(local, rows) || rank < 0 || rank >= kRanks ||
         a->world_size != kRanks || a->rank != rank || r4d_geti_or(a, "M", 0) < rows || r4d_geti_or(a, "block_size", 0) != kPage)
         return R4D_NO(RAD_E_SHAPE);
