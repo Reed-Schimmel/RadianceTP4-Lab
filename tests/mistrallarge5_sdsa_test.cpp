@@ -7,6 +7,10 @@
 
 #include "../arch/mistrallarge5/rad_block_sdsa.h"
 
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1419,6 +1423,487 @@ TEST(nemo_tp4_single_layer_scratch_cannot_overlap_previous_slices) {
         x.blk[0].step(&c, &k->b);
         CHECK(c.step_fail.empty());
         CHECK_LINT(x.b, &c);
+    }
+}
+
+/* Flash 422B (5632 hidden, 32 Q heads, 8 index heads) cyclic striped index across short (< 64K),
+ * 256K, 512K, and 1M contexts, both resident (i6r bs=16) and streamed + shared mirror (i6r/i4r
+ * bs=1), including MTP history passes and RADIANCE_SDSA_PRUNE_FUSED_GATE=1. */
+TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
+    struct CfgCase {
+        int64_t max_ctx;
+        int64_t want_plane_rows;
+        int64_t live_ctx;
+        int     batch_rows;
+        bool    stream;
+        int     kv_bits;
+        bool    fused_gate;
+    };
+    const CfgCase cases[] = {
+        {   16384, 256,   4096,  32, false, 6, false },
+        {   65536, 256,  32768,  32, false, 6, false },
+        {  262144,  64, 131072, 130, false, 6, false },
+        {  524288,  64, 262144, 130, true,  6, false },
+        { 1048576,  64, 524288, 130, true,  6, true  },
+        { 1048576,  64, 786432,  16, true,  4, false },
+    };
+    for (const auto& tc : cases) {
+        const char* prev_fg = std::getenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+        const std::string saved_fg = prev_fg ? prev_fg : "";
+        setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", tc.fused_gate ? "1" : "0", 1);
+        for (int rank = 0; rank < 4; ++rank) {
+            Tp4Options options(true, tc.stream, false);
+            Geom g = sdsa_geom(true, 4, rank, 2048, tc.max_ctx);
+            g.n_embd = Sdsa::kEmbdFlash;
+            g.n_head = g.n_head_all = Sdsa::kHeadsFlash;
+            g.kv_dtype = tc.kv_bits == 6 ? "i6r" : "i4r";
+            if (tc.stream) {
+                g.kv_resident = 131072;
+                g.kv_host_tokens = tc.max_ctx;
+            }
+            Built x;
+            sdsa_encs(x.b, true);
+            x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+            rad_op op_fill = rw(&x.b, RAD_OP(&x.b, "fill",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                        RAD_INT("n", g.n_embd),
+                                                        RAD_STR("dtype", "bf16"),
+                                                        RAD_F64("value", 0.0)),
+                                             RAD_NOWEIGHTS),
+                                {}, { x.w.in.x });
+            REQUIRE_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+            rad_op op_q = decl_trunk_quant(&x.b, g.max_tok, g.n_embd, x.w.in);
+            x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+            REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_OK);
+            CHECK(x.w.striped);
+            CHECK_EQ(x.w.shared, tc.stream);
+            CHECK(!x.w.distributed);
+
+            const RecBuf* sbuf = find_b(x.b, "sdsa.scores");
+            const RecBuf* lbt = find_b(x.b, "sdsa.logical_bt");
+            const RecBuf* pairs = find_b(x.b, "sdsa.pairs");
+            const RecBuf* gathered = find_b(x.b, "sdsa.gathered");
+            REQUIRE(sbuf && lbt && pairs && gathered);
+            CHECK_EQ(sbuf->d.shape[0], tc.want_plane_rows * tc.max_ctx);
+            CHECK_EQ(lbt->d.shape[0], g.max_seqs);
+            CHECK_EQ(lbt->d.shape[1], tc.max_ctx / Sdsa::kKvBlock);
+            CHECK_EQ(pairs->d.shape[0], tc.want_plane_rows);
+            CHECK_EQ(gathered->d.shape[0], 4 * tc.want_plane_rows);
+
+            Sdsa::Config cfg{};
+            cfg.kv_bits = tc.kv_bits;
+            cfg.idx_heads = Sdsa::kIdxHeadsFlash;
+            cfg.prune_history = true;
+            REQUIRE_EQ(x.blk[0].declare(&x.b, x.nm, g, 5, x.w, "layers.5.attention",
+                                        &x.caches, cfg), RAD_OK);
+            REQUIRE_EQ(x.blk[1].declare(&x.b, x.nm, g, 12, x.w, "layers.12.attention",
+                                        &x.caches, cfg), RAD_OK);
+
+            const auto& index = x.b.kv_groups[x.caches.index - 1];
+            const auto& core = x.b.kv_groups[x.caches.core - 1];
+            CHECK(!index.replicated);
+            CHECK(index.dense);
+            CHECK_EQ(rad_kv_group_row_elems(&index.d), 33);
+            CHECK_EQ(rad_kv_block_size(&x.b, x.caches.index), 16);
+            CHECK(core.replicated);
+            CHECK_EQ(rad_kv_block_size(&x.b, x.caches.core), tc.stream ? 1 : 16);
+            const RecOp* cand = find_op(x.b, "nemo_tp4_candidates");
+            const RecOp* ist = find_op(x.b, "nemo_tp4_index_store");
+            REQUIRE(cand && ist);
+            CHECK_EQ(pint(cand, "stripe"), rank);
+            CHECK_EQ(pint(cand, "heads"), 8);
+            CHECK_EQ(pint(ist, "stripe"), rank);
+            CHECK_EQ(count_op(x.b, "dsa_token_score"), 0);
+            if (tc.stream) {
+                const RecOp* sst = find_op(x.b, "kv_store_streamed");
+                REQUIRE(sst);
+                CHECK_EQ(pint(sst, "mirror_rank"), rank);
+                CHECK(pstr(sst, "kv_dtype") == (tc.kv_bits == 6 ? "i6r" : "i4r"));
+            }
+
+            StreamRig rig;
+            if (tc.stream) rig.size_for(find_op(x.b, "kv_resolve"), 13);
+            auto run_one = [&](const std::vector<int>& qlen, int ctx_len, int pass) {
+                auto k = kit(x.b, {}, qlen, ctx_len);
+                std::vector<std::vector<int32_t>> tables;
+                set_group_pitches(x, k.get(), tables);
+                if (tc.stream) k->kv[x.caches.core - 1].stream = &rig.st;
+                RadCtx c;
+                c.b = &x.b;
+                c.batch = &k->b;
+                c.stage_on = tc.stream && pass == 1;
+                RAD_ISSUE_N(&c, op_fill, k->b.n_tok, brows(x.w.in.x, k->b.n_tok));
+                RAD_ISSUE_N(&c, op_q, k->b.n_tok, brows(x.w.in.x, k->b.n_tok),
+                            brows(x.w.in.cq(), k->b.n_tok), brows(x.w.in.cs(), k->b.n_tok));
+                if (pass == 0) x.blk[0].step(&c, &k->b);
+                if (pass == 1) x.blk[0].step_kv_only(&c, &k->b);
+                if (pass == 2) x.blk[0].step_history_tail1(&c, &k->b);
+                if (pass == 3) {
+                    int32_t ids[] = { qlen[0] - 1, qlen[0] + qlen[1] - 1 };
+                    k->b.draft_out_ids = ids;
+                    k->b.n_draft_out = 2;
+                    k->b.draft_pass = -1;
+                    CHECK(x.blk[0].can_prune_history(&k->b));
+                    if (x.blk[0].can_prune_history(&k->b))
+                        x.blk[0].step_history_pruned(&c, &k->b);
+                }
+                CHECK(c.step_fail.empty());
+                CHECK_LINT(x.b, &c);
+                return issued_ops(x.b, c);
+            };
+
+            /* Multi-sequence step crossing the 64-row slice boundary (or single slice). */
+            const int half = tc.batch_rows / 2;
+            const auto ops0 = run_one({ half, tc.batch_rows - half }, (int)tc.live_ctx, 0);
+            const int64_t want_slices = (tc.batch_rows + tc.want_plane_rows - 1) / tc.want_plane_rows;
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_index_store"), 1);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_candidates"), want_slices);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_merge_plane"), want_slices);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "dsa_token_select"), want_slices);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "kv_resolve"), tc.stream ? 1 : 0);
+
+            /* Short-history take_all shortcut (<= 2048): stores index, skips candidates/merge. */
+            const auto ops_short = run_one({ 4 }, 1024, 0);
+            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_index_store"), 1);
+            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_candidates"), 0);
+            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_merge_plane"), 0);
+
+            /* MTP passes: cache-only, tail1, and multi-sequence pruned. */
+            const auto ops1 = run_one({ 16 }, (int)tc.live_ctx, 1);
+            CHECK_EQ(std::count(ops1.begin(), ops1.end(), "nemo_tp4_index_store"), 1);
+            CHECK_EQ(std::count(ops1.begin(), ops1.end(), "nemo_tp4_candidates"), 0);
+            const auto ops2 = run_one({ 16 }, (int)tc.live_ctx, 2);
+            CHECK_EQ(std::count(ops2.begin(), ops2.end(), "nemo_tp4_candidates"), 1);
+            const auto ops3 = run_one({ 7, 9 }, (int)tc.live_ctx, 3);
+            CHECK_EQ(std::count(ops3.begin(), ops3.end(), "nemo_tp4_candidates"), 1);
+            if (tc.fused_gate)
+                CHECK_EQ(std::count(ops3.begin(), ops3.end(), "gather_rows"), 3);
+        }
+        if (prev_fg) setenv("RADIANCE_SDSA_PRUNE_FUSED_GATE", saved_fg.c_str(), 1);
+        else unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
+    }
+
+    /* Nano resident + RAD_NEMO_INDEX_SHARD=1 with RAD_NEMO_DISTRIBUTED unset stays 64 MiB. */
+    {
+        Tp4Options options(true, false, false);
+        unsetenv("RAD_NEMO_DISTRIBUTED");
+        Geom g = sdsa_geom(true, 4, 0, 2048, 262144);
+        g.kv_dtype = "i6r";
+        auto x = build(g, true);
+        REQUIRE(x);
+        const RecBuf* sbuf = find_b(x->b, "sdsa.scores");
+        REQUIRE(sbuf);
+        CHECK_EQ(sbuf->d.shape[0], (int64_t)64 * 262144);
+    }
+}
+
+TEST(nemo_tp4_flash_striped_rejects_invalid_configs_before_collectives) {
+    auto try_wire = [](Geom g, int64_t idx_heads, const char* drop_op,
+                       bool stripe, bool share, bool dist) {
+        Tp4Options options(stripe, share, dist);
+        Built x;
+        sdsa_encs(x.b, true);
+        if (drop_op) x.b.undeclared.insert(drop_op);
+        x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        CHECK_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        return Sdsa::declare_wire(&x.b, x.nm, g, &x.w, idx_heads);
+    };
+    Geom base = sdsa_geom(true, 4, 0, 2048, 1048576);
+    base.n_embd = Sdsa::kEmbdFlash;
+    base.n_head = base.n_head_all = Sdsa::kHeadsFlash;
+    base.kv_dtype = "i6r";
+
+    /* Context > 1M, non-TP4, non-exact wire, missing kernels, and striped+distributed fail closed. */
+    Geom over = base; over.max_ctx = 1048576 + 16;
+    CHECK_EQ(try_wire(over, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
+    Geom tp2 = base; tp2.world = 2; tp2.attn_world = 2;
+    CHECK_EQ(try_wire(tp2, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
+    Geom inexact = base; inexact.wire_exact = false;
+    CHECK_EQ(try_wire(inexact, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, "nemo_tp4_index_store", true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, "nemo_tp4_candidates", true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, "nemo_tp4_merge_plane", true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, nullptr, true, false, true), RAD_E_UNSUPPORTED);
+
+    /* Mixed Flash trunk + incompatible MTP index heads or BF16 shared-mirror MTP fail closed. */
+    {
+        Tp4Options options(true, true, false);
+        Geom g = base;
+        g.kv_resident = 131072;
+        g.kv_host_tokens = 1048576;
+        Built x;
+        sdsa_encs(x.b, true);
+        x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_OK);
+        Sdsa::Config cfg{};
+        cfg.kv_bits = 6;
+        cfg.idx_heads = Sdsa::kIdxHeadsFlash;
+        REQUIRE_EQ(x.blk[0].declare(&x.b, x.nm, g, 5, x.w, "layers.5.attention",
+                                    &x.caches, cfg), RAD_OK);
+        Sdsa mtp{};
+        cfg.idx_heads = Sdsa::kIdxHeads;
+        CHECK_EQ(mtp.declare(&x.b, x.nm, g, 92, x.w, "mtp", &x.caches, cfg), RAD_E_UNSUPPORTED);
+        cfg.idx_heads = Sdsa::kIdxHeadsFlash;
+        cfg.kv_bits = 0;
+        CHECK_EQ(mtp.declare(&x.b, x.nm, g, 92, x.w, "mtp", &x.caches, cfg), RAD_E_UNSUPPORTED);
+
+        /* Runtime S > g.max_seqs fails step() cleanly rather than overrunning logical_bt. */
+        auto k = kit(x.b, {}, { 1, 1, 1, 1, 1, 1, 1, 1, 1 }, 4096);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(x, k.get(), tables);
+        RadCtx c;
+        c.b = &x.b;
+        c.batch = &k->b;
+        x.blk[0].step(&c, &k->b);
+        CHECK(!c.step_fail.empty());
+    }
+}
+
+/* Deterministic replicated oracle matching libr4d/r4d_nemo_tp4.h and dsa_key_from_f32: verifies
+ * local cyclic ownership, exact F32 ID round-trip up to 1M, empty ranks, ties at the 2048th
+ * threshold, signed zero (-0.0f vs +0.0f), holes, out-of-range physical pages, and four distinct
+ * 1M sequences interleaved across a 4M-token pool (both bs=16 resident and bs=1 streamed cores). */
+TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
+    auto dsa_key = [](float v) -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        const uint32_t a = u & 0x7FFFFFFFu;
+        if (a >= 0x7F800000u) return 0u; /* Inf / NaN ignored */
+        if (a == 0u) return 0x80000000u; /* +0.0f and -0.0f share identical rank */
+        const uint32_t xm = (uint32_t)((int32_t)u >> 31) | 0x80000000u;
+        return u ^ xm;
+    };
+    constexpr int kTopk = 2048;
+    constexpr int kPage = 16;
+    constexpr int kLocalPage = 4;
+
+    /* Exact IEEE-754 F32 logical ID round-trip across the entire 1M range [0, 1,048,575]. */
+    for (int id : { 0, 1, 2, 3, 2047, 2048, 65535, 65536, 262143, 262144,
+                    524287, 524288, 1048572, 1048573, 1048574, 1048575 }) {
+        const float f = (float)id;
+        CHECK_EQ((int)f, id);
+    }
+
+    auto select_top = [&](const std::vector<float>& scores, const std::vector<int32_t>& bt,
+                          int bs, int pos, int max_pages, std::vector<int32_t>* out_slots) {
+        struct Entry { uint32_t key; int id; int32_t slot; };
+        std::vector<Entry> valid;
+        const int lim = std::min<int>((int)scores.size() - 1, pos);
+        for (int tok = 0; tok <= lim; ++tok) {
+            const int pg = bt[(size_t)(tok / bs)];
+            if (pg < 0 || pg >= max_pages) continue;
+            const uint32_t key = dsa_key(scores[(size_t)tok]);
+            if (key == 0u) continue;
+            valid.push_back({ key, tok, pg * bs + (tok % bs) });
+        }
+        auto cmp = [](const Entry& a, const Entry& b) {
+            return a.key != b.key ? a.key > b.key : a.id < b.id;
+        };
+        if ((int)valid.size() > kTopk) {
+            std::nth_element(valid.begin(), valid.begin() + kTopk, valid.end(), cmp);
+            valid.resize(kTopk);
+        }
+        std::sort(valid.begin(), valid.end(), cmp);
+        out_slots->resize(valid.size());
+        for (size_t i = 0; i < valid.size(); ++i) (*out_slots)[i] = valid[i].slot;
+    };
+
+    /* Part 1: Exhaustive small/medium edge-case oracle (empty ranks, threshold ties, signed zero,
+     * NaN/Inf, holes, out-of-range physical pages, resident bs=16 & streamed bs=1 core tables). */
+    {
+        constexpr int kCols = 16384;
+        constexpr int kPages = kCols / kPage;
+        constexpr int kPoolPages = kPages + 32;
+        std::mt19937 rng(0xF1A54u);
+        std::vector<int32_t> idx_bt(kPages);
+        std::iota(idx_bt.begin(), idx_bt.end(), 10);
+        std::shuffle(idx_bt.begin(), idx_bt.end(), rng);
+        idx_bt[0] = 5;
+        idx_bt[3] = -1;               /* hole */
+        idx_bt[7] = kPoolPages + 99;  /* out-of-range physical page */
+        idx_bt[kPages - 1] = kPoolPages - 1;
+
+        std::vector<int32_t> core_bt_16(kPages);
+        std::iota(core_bt_16.begin(), core_bt_16.end(), 0);
+        std::reverse(core_bt_16.begin(), core_bt_16.end());
+        core_bt_16[3] = -1;
+        core_bt_16[7] = -1;
+
+        std::vector<int32_t> core_bt_1(kCols);
+        for (int t = 0; t < kCols; ++t)
+            core_bt_1[(size_t)t] = (idx_bt[(size_t)(t / kPage)] < 0 ||
+                                    idx_bt[(size_t)(t / kPage)] >= kPoolPages)
+                                       ? -1
+                                       : (kCols - 1 - t);
+
+        /* Synthetic full-index scores exercising ties at threshold, +0/-0, negatives, -inf, NaN. */
+        std::vector<float> full_scores(kCols, 0.0f);
+        for (int t = 0; t < kCols; ++t) {
+            if (t % 17 == 0) full_scores[(size_t)t] = -0.0f;
+            else if (t % 17 == 1) full_scores[(size_t)t] = +0.0f;
+            else if (t % 29 == 0) full_scores[(size_t)t] = -INFINITY;
+            else if (t % 31 == 0) full_scores[(size_t)t] = std::nanf("");
+            else if (t % 5 == 0) full_scores[(size_t)t] = 1.5f; /* heavy cross-rank ties */
+            else full_scores[(size_t)t] = (float)((int)(rng() % 2001) - 1000) / 100.0f;
+        }
+        /* Replicate into cyclic 4-rank local storage via map_slots (slot & 3 == r, slot >> 2). */
+        std::vector<float> striped_pool[4];
+        for (int r = 0; r < 4; ++r)
+            striped_pool[r].assign((size_t)kPoolPages * kLocalPage, -INFINITY);
+        for (int tok = 0; tok < kCols; ++tok) {
+            const int pg = idx_bt[(size_t)(tok / kPage)];
+            if (pg < 0 || pg >= kPoolPages) continue;
+            const int phys_slot = pg * kPage + (tok % kPage);
+            const int owner = phys_slot & 3;
+            const int local_slot = phys_slot >> 2;
+            striped_pool[owner][(size_t)local_slot] = full_scores[(size_t)tok];
+        }
+
+        for (int pos : { 0, 1, 2, 3, 4, 15, 16, 17, 2047, 2048, 2049, 4095, kCols - 1 }) {
+            /* 1. Replicated reference selection. */
+            std::vector<int32_t> ref_slots_16, ref_slots_1;
+            select_top(full_scores, core_bt_16, kPage, pos, kPoolPages, &ref_slots_16);
+            select_top(full_scores, core_bt_1, 1, pos, kCols, &ref_slots_1);
+
+            /* 2. Cyclic TP4 striped pipeline: local candidates -> all_gather -> merge_plane -> select. */
+            std::vector<float> merged(kCols, -INFINITY);
+            for (int r = 0; r < 4; ++r) {
+                const int local_pos = pos >= r ? (pos - r) / 4 : -1;
+                std::vector<int32_t> logical_bt(kPages, -1);
+                std::vector<float> local_scores(kPages * kLocalPage, -INFINITY);
+                for (int p = 0; p < kPages; ++p) {
+                    const int phys = idx_bt[(size_t)p];
+                    if (phys < 0 || phys >= kPoolPages) continue;
+                    logical_bt[(size_t)p] = p;
+                    for (int o = 0; o < kLocalPage; ++o) {
+                        const int ltok = p * kLocalPage + o;
+                        if (ltok <= local_pos)
+                            local_scores[(size_t)ltok] =
+                                striped_pool[r][(size_t)phys * kLocalPage + o];
+                    }
+                }
+                std::vector<int32_t> local_ids;
+                select_top(local_scores, logical_bt, kLocalPage, local_pos, kPages, &local_ids);
+                CHECK((int)local_ids.size() <= kTopk);
+                if (pos < r) CHECK(local_ids.empty()); /* empty rank check */
+                /* pack (F32 logical IDs) -> scatter into merged plane */
+                for (int lid : local_ids) {
+                    const float fid = (float)(r + 4 * lid);
+                    const int gid = (int)fid;
+                    REQUIRE(gid >= 0 && gid < kCols);
+                    CHECK_EQ(gid, r + 4 * lid);
+                    merged[(size_t)gid] = local_scores[(size_t)lid];
+                }
+            }
+            std::vector<int32_t> got_slots_16, got_slots_1;
+            select_top(merged, core_bt_16, kPage, pos, kPoolPages, &got_slots_16);
+            select_top(merged, core_bt_1, 1, pos, kCols, &got_slots_1);
+            CHECK(got_slots_16 == ref_slots_16);
+            CHECK(got_slots_1 == ref_slots_1);
+        }
+    }
+
+    /* Part 2: 4M-token pool (262,144 physical pages) with 4 distinct 1M-token sequences and
+     * interleaved/permuted allocator reuse: verify disjoint cyclic ownership, physical slot math,
+     * and exact top-2048 parity at 65K, 256K, 512K, and 1M - 1. */
+    {
+        constexpr int kSeqPages = (1 << 20) / kPage;      /* 65,536 pages = 1,048,576 tokens */
+        constexpr int kPoolPages = 4 * kSeqPages;         /* 262,144 pages = 4,194,304 tokens */
+        constexpr int kPoolTokens = kPoolPages * kPage;   /* 4,194,304 */
+        std::vector<int32_t> bt[4];
+        for (int s = 0; s < 4; ++s) {
+            bt[s].resize(kSeqPages);
+            for (int p = 0; p < kSeqPages; ++p)
+                /* Interleaved cyclic allocator reuse across all 4M pages. */
+                bt[s][(size_t)p] = ((p * 4 + s) * 17 + 31) % kPoolPages;
+            bt[s][4096 + s] = -1; /* per-sequence hole */
+        }
+        /* Check slot ownership bijection on sampled pages up to the very end of the 4M pool. */
+        for (int s = 0; s < 4; ++s) {
+            for (int p : { 0, 1, 128, 4096, 16383, 32767, 65535 }) {
+                const int phys = bt[s][(size_t)p];
+                if (phys < 0) continue;
+                for (int off = 0; off < kPage; ++off) {
+                    const int slot = phys * kPage + off;
+                    REQUIRE(slot >= 0 && slot < kPoolTokens);
+                    const int owner = slot & 3;
+                    const int lslot = slot >> 2;
+                    CHECK_EQ(lslot / kLocalPage, phys);
+                    CHECK_EQ(lslot % kLocalPage, off / 4);
+                    CHECK_EQ(owner, off & 3);
+                }
+            }
+        }
+        /* Sparse high-score needles across 65K / 256K / 512K / 1M-1 for sequence 3: confirm exact
+         * top-2048 parity (including ties at 1,048,572..1,048,575) between replicated and striped. */
+        const int pos_cases[] = { 65535, 262143, 524287, (1 << 20) - 1 };
+        const int64_t N = 1 << 20;
+        std::vector<float> seq_scores((size_t)N, -5.0f);
+        /* Plant 4,000 competitive scores spanning the entire 1M range, with cross-rank ties. */
+        for (int i = 0; i < 4000; ++i) {
+            const int tok = (int)(((int64_t)i * 262) % (N - 4));
+            seq_scores[(size_t)tok] = (i % 7 == 0) ? 10.0f : (float)(i % 500) * 0.02f;
+        }
+        for (int tail = (int)N - 8; tail < (int)N; ++tail) seq_scores[(size_t)tail] = 10.0f;
+
+        for (int pos : pos_cases) {
+            /* Replicated reference over active pages up to pos. */
+            struct Cand { uint32_t key; int id; int32_t slot; };
+            auto cmp = [](const Cand& a, const Cand& b) {
+                return a.key != b.key ? a.key > b.key : a.id < b.id;
+            };
+            std::vector<Cand> ref, merged;
+            for (int tok = 0; tok <= pos; ++tok) {
+                const int phys = bt[3][(size_t)(tok / kPage)];
+                if (phys < 0) continue;
+                const float v = seq_scores[(size_t)tok];
+                if (v < -4.0f) continue; /* background -5.0f cannot enter top 2048 here */
+                ref.push_back({ dsa_key(v), tok, phys * kPage + (tok % kPage) });
+            }
+            if ((int)ref.size() > kTopk) {
+                std::nth_element(ref.begin(), ref.begin() + kTopk, ref.end(), cmp);
+                ref.resize(kTopk);
+            }
+            std::sort(ref.begin(), ref.end(), cmp);
+
+            /* Striped 4-rank local top-2048 -> F32 ID wire -> global top-2048. */
+            for (int r = 0; r < 4; ++r) {
+                const int lpos = pos >= r ? (pos - r) / 4 : -1;
+                std::vector<Cand> loc;
+                for (int lid = 0; lid <= lpos; ++lid) {
+                    const int tok = r + 4 * lid;
+                    const int phys = bt[3][(size_t)(tok / kPage)];
+                    if (phys < 0) continue;
+                    const float v = seq_scores[(size_t)tok];
+                    if (v < -4.0f) continue;
+                    loc.push_back({ dsa_key(v), lid, 0 });
+                }
+                if ((int)loc.size() > kTopk) {
+                    std::nth_element(loc.begin(), loc.begin() + kTopk, loc.end(), cmp);
+                    loc.resize(kTopk);
+                }
+                std::sort(loc.begin(), loc.end(), cmp);
+                for (const auto& e : loc) {
+                    const int gid = (int)(float)(r + 4 * e.id);
+                    CHECK_EQ(gid, r + 4 * e.id);
+                    const int phys = bt[3][(size_t)(gid / kPage)];
+                    merged.push_back({ e.key, gid, phys * kPage + (gid % kPage) });
+                }
+            }
+            if ((int)merged.size() > kTopk) {
+                std::nth_element(merged.begin(), merged.begin() + kTopk, merged.end(), cmp);
+                merged.resize(kTopk);
+            }
+            std::sort(merged.begin(), merged.end(), cmp);
+            REQUIRE_EQ(merged.size(), ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                CHECK_EQ(merged[i].id, ref[i].id);
+                CHECK_EQ(merged[i].slot, ref[i].slot);
+            }
+        }
     }
 }
 

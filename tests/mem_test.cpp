@@ -2022,6 +2022,103 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
     }
 }
 
+/* Flash 422B 13-layer SDSA with striped index (33 B/tok/layer, dense_read, !replicated) beside a
+ * streamed shared-mirror i6r core (388 B/tok/layer, bs=1, replicated): verify stream-group
+ * selection skips the dense index, owners are [0,0,0,0], index VRAM drops 4x at 4M tokens, and
+ * host mirror bytes are charged once across TP4. */
+TEST(flash_striped_index_with_shared_i6r_mirror_4m_budget_and_layout) {
+    auto flash_groups = [](bool striped) {
+        std::vector<KVGroupInfo> groups(3); /* 0 is sentinel; 1 = core, 2 = index */
+        std::vector<int32_t> layers = { 5, 12, 21, 30, 39, 48, 57, 64, 71, 78, 85, 91, 92 };
+        /* Group 1: kv_sdsa_core (i6r, bs=1, replicated, streamed). */
+        auto& core = groups[1];
+        core.name = "kv_sdsa_core";
+        core.decl.kind = RAD_KV_FULL;
+        core.decl.dtype = RAD_I6R;
+        core.decl.n_head_kv = 1;
+        core.decl.head_dim = 256;
+        core.block_size = 1;
+        core.layers = layers;
+        core.bytes_per_block = (int64_t)layers.size() * 388;
+        core.replicated = true;
+        /* Group 2: kv_sdsa_index (dense_read, bs=16; striped 33 B/tok !replicated vs 132 B/tok). */
+        auto& idx = groups[2];
+        idx.name = "kv_sdsa_index";
+        idx.decl.kind = RAD_KV_FULL;
+        idx.decl.dtype = RAD_U8;
+        idx.decl.n_head_kv = 1;
+        idx.decl.head_dim = 66;
+        if (striped) idx.decl.state_dim[0] = 33;
+        idx.block_size = 16;
+        idx.layers = layers;
+        idx.bytes_per_block = (int64_t)layers.size() * 16 * (striped ? 33 : 132);
+        idx.dense_read = true;
+        idx.replicated = !striped;
+        return groups;
+    };
+
+    RadKernelInfo info{};
+    info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
+    KernelRow row{};
+    row.info = &info;
+    Program programs[4];
+    std::vector<const Program*> ranks;
+    for (int r = 0; r < 4; ++r) {
+        auto& p = programs[r];
+        p.kv_groups = flash_groups(true);
+        p.ops = stream_program(p.kv_groups[1], 513).ops;
+        p.ops.back().base.set_i("head_dim", 256);
+        p.ops.back().base.set_i("n_head_kv", 1);
+        p.ops.back().base.set_s("kv_dtype", "i6r");
+        p.ops.back().base.set_i("mirror_rank", r);
+        p.ops.back().bands.front().dom[RAD_DOMAIN_DEVICE].row = &row;
+        ranks.push_back(&p);
+    }
+
+    /* Streaming must pick kv_sdsa_core (1), never dense_read kv_sdsa_index (2). */
+    CHECK_EQ(kv_stream_group(programs[0].kv_groups, &programs[0]), 1);
+    std::vector<int> owners;
+    CHECK_OK(kvstream_replica_owners(ranks, 1, true, &owners));
+    CHECK(owners == (std::vector<int>{ 0, 0, 0, 0 }));
+
+    /* Verify exact 4x index payload reduction at 4,194,304 pooled tokens (262,144 pages of 16). */
+    const auto rep_g = flash_groups(false);
+    const auto str_g = flash_groups(true);
+    CHECK_EQ(str_g[2].bytes_per_block * 4, rep_g[2].bytes_per_block);
+    CHECK(!str_g[2].replicated);
+    CHECK(rep_g[2].replicated);
+    constexpr int64_t kPages4M = (4LL << 20) / 16;
+    const int64_t rep_idx_bytes = kPages4M * rep_g[2].bytes_per_block;
+    const int64_t str_idx_bytes = kPages4M * str_g[2].bytes_per_block;
+    CHECK_EQ(rep_idx_bytes, (4LL << 20) * 13 * 132);
+    CHECK_EQ(str_idx_bytes, (4LL << 20) * 13 * 33);
+    CHECK_EQ((rep_idx_bytes - str_idx_bytes) * 4, (4LL << 20) * 13 * 132 * 3);
+
+    /* Verify four-rank host mirror borrowing with striped resident index alongside it. */
+    Fixture f[4];
+    KVStreamHostUse use;
+    for (int r = 0; r < 4; ++r) {
+        auto& a = f[r];
+        a.cfg.checkpoint_slots = 0;
+        a.cfg.max_ctx = 1024;
+        a.cfg.vram_kv_mib = 16;
+        CHECK_OK(configure_pools(a.pools, a.cfg));
+        a.kv.cap_resident_tokens(1, 64);
+        CHECK_OK(a.kv.plan_groups(str_g, a.cfg));
+        CHECK(!a.kv.plan(2)->replicated);
+        CHECK_EQ(a.kv.plan(2)->layer_bytes_per_block(), 16 * 33);
+        if (r != 0) a.kv.share_stream_host(1, f[0].kv);
+        kvstream_host_add(&use, a.kv);
+        CHECK_OK(a.kv.alloc_stream(rad_malloc_allocator(), a.pools.kv()));
+        CHECK_OK(a.kv.carve(a.pools.kv()));
+    }
+    const auto cost = f[0].kv.stream_cost();
+    CHECK(cost.host_bytes > 0);
+    CHECK_EQ(use.sum.host_bytes, cost.host_bytes);
+    CHECK_EQ(use.sum.map_bytes, cost.map_bytes * 4);
+    for (auto& a : f) a.kv.free_stream(rad_malloc_allocator());
+}
+
 TEST(a_streamed_plan_allocates_reports_and_frees_its_mirror) {
     /* The host mirror and the ring's maps, end to end: what stream_cost() promises is what
      * alloc_stream() takes, the mirror is zeroed (a block nothing wrote yet must read as zeros, not

@@ -899,50 +899,58 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
 }
 
 // Simulate four ranks on one card. Concatenation here models the exact TP wire.
-// Use the same stock H4 and top-k rows on a full index as the oracle. The two
-// sequences have different lengths and page maps. One query forces all ties.
-void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch) {
+// Use the same stock H4 (Nano) or H8 (Flash) and top-k rows on a full index as
+// the oracle. The two sequences have different lengths and page maps. One query
+// forces all ties.
+void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch,
+                   int idx_heads = IDX_H, int custom_N = 0) {
     const auto* store = gpu.row("dsa_index_store_fp8");
     const auto* local_store = gpu.row("nemo_tp4_index_store");
     const auto* candidates = gpu.row(contiguous ? "nemo_tp4_key_candidates" : "nemo_tp4_candidates");
     const auto* merge = gpu.row(contiguous ? "nemo_tp4_key_merge" : "nemo_tp4_merge_plane");
-    const auto* score = gpu.row("dsa_token_score_fp8_h4");
+    const auto* score = gpu.row(idx_heads == 4 ? "dsa_token_score_fp8_h4" : "dsa_token_score_fp8");
     const auto* select = gpu.row("dsa_token_select_nemo_i32");
     if (!store || !local_store || !candidates || !merge || !score || !select) {
-        report("Nano TP4", false, "missing row");
+        report("Nemo TP4", false, "missing row");
         return;
     }
-    const int N = contiguous ? 65472 : 12288, pages = N / BS;
-    constexpr int M = 6, row = IDX_D + 4;
-    std::mt19937 rnd(0x5135u);
-    std::vector<uint16_t> x(N * IDX_D), gate_in(N * IDX_H);
+    const int N = custom_N > 0 ? custom_N : (contiguous ? 65472 : (split_scratch ? 65536 : 12288));
+    const int pages = N / BS;
+    const int M = custom_N >= 524288 ? 4 : 6;
+    constexpr int row = IDX_D + 4;
+    std::mt19937 rnd(0x5135u ^ (unsigned)idx_heads ^ (unsigned)N);
+    std::vector<uint16_t> x((size_t)N * IDX_D), gate_in((size_t)N * idx_heads);
     for (auto& v : x) v = rad_f32_to_bf16((int(rnd() % 129) - 64) / 32.0f);
     for (auto& v : gate_in) v = rad_f32_to_bf16((int(rnd() % 33) - 16) / 8.0f);
-    std::vector<int32_t> sm(N), bt(2 * pages), positions{0, 2314, N/4 + 128, N-3, N-2, N-1};
+    std::vector<int32_t> sm(N), bt(2 * pages);
+    std::vector<int32_t> positions = custom_N >= 524288
+        ? std::vector<int32_t>{ 0, 2314, N / 2 - 1, N - 1 }
+        : std::vector<int32_t>{ 0, 2314, N / 4 + 128, N - 3, N - 2, N - 1 };
     std::iota(sm.begin(), sm.end(), 0);
     std::iota(bt.begin(), bt.begin() + pages, 0);
     for (int i = 0; i < pages; ++i) bt[pages+i] = pages - 1 - i;
     bt[pages + 2] = -1;  // corresponding hole in the logical and physical tables
-    std::vector<uint8_t> q(M * IDX_H * IDX_D);
+    std::vector<uint8_t> q((size_t)M * idx_heads * IDX_D);
     for (auto& v : q) v = rad_f32_to_fp8e4m3((int(rnd() % 41) - 20) / 8.0f);
-    std::vector<float> gates(M * IDX_H, 1.0f);
-    std::fill(gates.end() - IDX_H, gates.end(), 0.0f);
+    std::vector<float> gates((size_t)M * idx_heads, 1.0f);
+    std::fill(gates.end() - idx_heads, gates.end(), 0.0f);
     auto zero = [](int64_t n) { return std::vector<uint8_t>((size_t)n, 0); };
-    Dbuf dx(bytes(x)), dsm(bytes(sm)), dgi(bytes(gate_in)), dgo(zero(N*IDX_H*4)),
-         dnw(bytes(std::vector<float>(IDX_D, 1.f))), dnb(zero(IDX_D*4)), dcache(zero(N*row)),
-         dlocal(zero(N*row/4)), dmap(zero(N*4)), dlocalgate(zero(N*IDX_H*4)),
-         dq(q), dqs(bytes(std::vector<float>(M*IDX_H, 0.125f))), dg(bytes(gates)),
+    const int64_t n64 = N, m64 = M, h64 = idx_heads;
+    Dbuf dx(bytes(x)), dsm(bytes(sm)), dgi(bytes(gate_in)), dgo(zero(n64*h64*4)),
+         dnw(bytes(std::vector<float>(IDX_D, 1.f))), dnb(zero(IDX_D*4)), dcache(zero(n64*row)),
+         dlocal(zero(n64*row/4)), dmap(zero(n64*4)), dlocalgate(zero(n64*h64*4)),
+         dq(q), dqs(bytes(std::vector<float>((size_t)(m64*h64), 0.125f))), dg(bytes(gates)),
          dbt(bytes(bt)), dpos(bytes(positions)), dcu(bytes(std::vector<int32_t>{0, 2, M})),
-         dfull(zero(M*N*4)), dscratch(zero(M*N)), dpairs(zero(4*M*2*TOPK*4)),
-         dlen(zero(M*4)), dlogical(zero(2*pages*4)), dmerged(zero(M*N*4));
+         dfull(zero(m64*n64*4)), dscratch(zero(m64*n64)), dpairs(zero(4*m64*2*TOPK*4)),
+         dlen(zero(m64*4)), dlogical(zero(2*(int64_t)pages*4)), dmerged(zero(m64*n64*4));
     auto idx = [&](int rank) {
         const bool local = rank >= 0;
         std::vector<RadTensor> t = {
             tensor(dx.p, RAD_BF16, {N, IDX_D}), {}, tensor(dsm.p, RAD_I32, {N}),
             tensor(local ? dlocal.p : dcache.p, RAD_U8, {pages, 1, BS, local ? row/4 : row}),
             tensor(dnw.p, RAD_F32, {IDX_D}), tensor(dnb.p, RAD_F32, {IDX_D}),
-            tensor(dgi.p, RAD_BF16, {N, IDX_H}),
-            tensor(local ? dlocalgate.p : dgo.p, RAD_F32, {N, IDX_H}) };
+            tensor(dgi.p, RAD_BF16, {N, idx_heads}),
+            tensor(local ? dlocalgate.p : dgo.p, RAD_F32, {N, idx_heads}) };
         std::vector<RadParam> p = { pint("M", N), pint("n", IDX_D), pint("block_size", BS),
                                    pf64("eps", 1e-6) };
         if (local) {
@@ -964,44 +972,47 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
             ok &= idx(rank) == RAD_OK;
             const auto compressed = dlocal.get();
             ok &= dlocalgate.get() == gates_ref;
-            for (int i = 0; i < N/4; ++i)
-                ok &= !std::memcmp(&compressed[i*row], &full_index[(4*i+rank)*row], row);
+            for (int64_t i = 0; i < n64/4; ++i)
+                ok &= !std::memcmp(&compressed[(size_t)(i*row)],
+                                   &full_index[(size_t)((4*i+rank)*row)], row);
         }
         std::vector<RadTensor> t = {
-            tensor(dq.p, RAD_F8E4M3, {M*IDX_H, IDX_D}), tensor(dqs.p, RAD_F32, {M*IDX_H, 1}),
-            tensor(dg.p, RAD_F32, {M, IDX_H}),
+            tensor(dq.p, RAD_F8E4M3, {m64*h64, IDX_D}), tensor(dqs.p, RAD_F32, {m64*h64, 1}),
+            tensor(dg.p, RAD_F32, {M, idx_heads}),
             tensor(packed ? dlocal.p : dcache.p, RAD_U8, {pages, 1, BS, packed ? row/4 : row}),
-            table, pos, cu, tensor(local ? dscratch.p : dfull.p, RAD_F32, {local ? M*N/4 : M*N}) };
+            table, pos, cu, tensor(local ? dscratch.p : dfull.p, RAD_F32, {local ? m64*n64/4 : m64*n64}) };
         if (local) {
-            t.push_back(tensor(dpairs.p + rank*M*2*TOPK*4, RAD_F32, {M, 2*TOPK}));
+            t.push_back(tensor(dpairs.p + (size_t)rank*m64*2*TOPK*4, RAD_F32, {M, 2*TOPK}));
             t.push_back(tensor(dmap.p, RAD_I32, {M}));
             t.push_back(tensor(dlen.p, RAD_I32, {M}));
             t.push_back(tensor(dlogical.p, RAD_I32, {2, contiguous ? pages / 4 : pages}, {pages, 1}));
-            auto params = std::vector<RadParam>{pint("M", contiguous ? 16 : 256), pint("stripe", rank)};
+            auto params = std::vector<RadParam>{
+                pint("M", split_scratch ? M : (contiguous ? 16 : 256)),
+                pint("stripe", rank), pint("heads", idx_heads) };
             int64_t sb = split_scratch ? scratch_of(candidates, t, params) : 0;
             Dbuf work(zero(sb));
             ok &= !split_scratch || sb > 0;
             ok &= run(candidates, t, params, nullptr, 0, (rank + 1) % 4, 4) == RAD_E_SHAPE;
             ok &= run(candidates, t, params, sb ? work.p : nullptr, sb, rank, 4) == RAD_OK;
         } else {
-            ok &= run(score, t, {pint("M", M), pint("n", IDX_D), pint("heads", IDX_H),
+            ok &= run(score, t, {pint("M", M), pint("n", IDX_D), pint("heads", idx_heads),
                        pint("block_size", BS), pint("window", 0), pint("seqs", 2),
                        pstr("dtype", "fp8_e4m3")}) == RAD_OK;
         }
     }
     const auto gathered = tensor(dpairs.p, RAD_F32, {4*M, 2*TOPK});
     if (!contiguous) {
-        ok &= run(merge, {gathered, tensor(dmerged.p, RAD_F32, {M*N})}, {pint("M", 256)},
+        ok &= run(merge, {gathered, tensor(dmerged.p, RAD_F32, {m64*n64})}, {pint("M", 256)},
                   nullptr, 0, 0, 4) == RAD_OK;
     }
     for (int bs : {1, 16}) {
         if (contiguous && bs != BS) continue;
-        std::vector<int32_t> core(2*N/bs);
+        std::vector<int32_t> core((size_t)(2*n64/bs));
         std::iota(core.rbegin(), core.rend(), 0);
-        for (int i = 0; i < BS / bs; ++i) core[N/bs + 2*BS/bs + i] = -1;
-        Dbuf dcore(bytes(core)), ids(zero(M*TOPK*4)), len(zero(M*4));
+        for (int i = 0; i < BS / bs; ++i) core[(size_t)(n64/bs + 2*BS/bs + i)] = -1;
+        Dbuf dcore(bytes(core)), ids(zero(m64*TOPK*4)), len(zero(m64*4));
         auto choose = [&](Dbuf& plane) {
-            ok &= run(select, {tensor(plane.p, RAD_F32, {M*N}), tensor(dcore.p, RAD_I32, {2, N/bs}),
+            ok &= run(select, {tensor(plane.p, RAD_F32, {m64*n64}), tensor(dcore.p, RAD_I32, {2, n64/bs}),
                                 pos, cu, tensor(ids.p, RAD_I32, {M, TOPK}), tensor(len.p, RAD_I32, {M})},
                        {pint("M", M), pint("topk", TOPK), pint("window", 0),
                         pint("block_size", bs), pint("seqs", 2)}) == RAD_OK;
@@ -1009,8 +1020,8 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
         };
         const auto expected = choose(dfull);
         if (contiguous) {
-            ids.put(zero(M*TOPK*4));
-            len.put(zero(M*4));
+            ids.put(zero(m64*TOPK*4));
+            len.put(zero(m64*4));
             ok &= run(merge, {gathered, tensor(dcore.p, RAD_I32, {2, pages}), pos, cu,
                               tensor(ids.p, RAD_I32, {M, TOPK}), tensor(len.p, RAD_I32, {M})},
                       {pint("M", 16)}, nullptr, 0, 0, 4) == RAD_OK;
@@ -1019,7 +1030,9 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch)
             ok &= expected == choose(dmerged);
         }
     }
-    report(contiguous ? "Nano TP4 contiguous keys + direct merge" : "Nano TP4 cyclic index + exact top-k",
+    report(fmt("%s TP4 %s (h=%d, N=%d)", idx_heads == 8 ? "Flash" : "Nano",
+               contiguous ? "contiguous keys + direct merge" : "cyclic index + exact top-k",
+               idx_heads, N),
            ok, fmt("ragged two-sequence batch, ties, missing pages, scratch=%d", int(split_scratch)));
 }
 
@@ -1239,9 +1252,13 @@ int main(int argc, char** argv) {
     }
 
     if (r4d.row("nemo_tp4_candidates")) {
-        nemo_tp4_case(r4d, false, false);
-        nemo_tp4_case(r4d, true, false);
-        nemo_tp4_case(r4d, true, true);
+        nemo_tp4_case(r4d, false, false, 4);
+        nemo_tp4_case(r4d, false, true,  4);
+        nemo_tp4_case(r4d, true,  false, 4);
+        nemo_tp4_case(r4d, true,  true,  4);
+        nemo_tp4_case(r4d, false, false, 8);
+        nemo_tp4_case(r4d, false, true,  8);
+        nemo_tp4_case(r4d, false, true,  8, 1048576);
     }
 
     std::printf("mqa_attn_sparse\n");
