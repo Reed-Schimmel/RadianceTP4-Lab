@@ -798,6 +798,7 @@ static const RadParamSpec kNemoTp4StoreP[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD
 static const RadOperandSpec kNemoTp4StoreO[] = { RAD_SO_IN("k"), RAD_SO_INO("k_scale"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("cache"), RAD_SO_WGT("norm_w"), RAD_SO_WGT("norm_b"), RAD_SO_INO("gate_in"), RAD_SO_OUTO("gate_out"), RAD_SO_OUT("local_slots") };
 static const RadParamSpec kNemoTp4CandidatesP[] = { RAD_SP_I("M"), RAD_SP_I("stripe"), RAD_SP_IO("heads") };
 static const RadOperandSpec kNemoTp4CandidatesO[] = { RAD_SO_IN("q"), RAD_SO_IN("q_scale"), RAD_SO_IN("gate"), RAD_SO_IN("cache"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("scores"), RAD_SO_OUT("pairs"), RAD_SO_OUT("local_positions"), RAD_SO_OUT("local_lengths"), RAD_SO_OUT("logical_bt") };
+static const RadParamSpec kNemoTp4CyclicMergeP[] = { RAD_SP_I("M"), RAD_SP_I("block_size") };
 static const RadOperandSpec kNemoTp4KeyMergeO[] = { RAD_SO_IN("gathered"), RAD_SO_IN("bt"), RAD_SO_IN("positions"), RAD_SO_IN("cu"), RAD_SO_OUT("slots"), RAD_SO_OUT("lengths") };
 static const RadOperandSpec kNemoTp4MergeO[] = { RAD_SO_IN("gathered"), RAD_SO_OUT("scores") };
 
@@ -1112,6 +1113,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "mul_weight", RAD_SCH_ARR(kRadSp_154), RAD_SCH_ARR(kRadSo_160), "y = x * w, `w` a WEIGHT of one element (a scalar for the whole output) or of one row (broadcast down the rows): a learned gain on an activation. f32 product, rounded once." },
     { "multimax", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_172), "ERNIE-5.5 piecewise polynomial logit activation: x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2." },
     { "nemo_tp4_candidates", RAD_SCH_ARR(kNemoTp4CandidatesP), RAD_SCH_ARR(kNemoTp4CandidatesO), "Score cyclic keys on one of four ranks, emitting 2048 logical token IDs followed by their FP32 scores per query." },
+    { "nemo_tp4_cyclic_merge", RAD_SCH_ARR(kNemoTp4CyclicMergeP), RAD_SCH_ARR(kNemoTp4KeyMergeO), "Select up to 2048 slots directly from four cyclic candidate lists, preserving global logical token ID order and tie breaking." },
     { "nemo_tp4_index_store", RAD_SCH_ARR(kNemoTp4StoreP), RAD_SCH_ARR(kNemoTp4StoreO), "Fused Nano index store into four 132-byte rows per 16-token page. All ranks keep the gates." },
     { "nemo_tp4_key_candidates", RAD_SCH_ARR(kNemoTp4CandidatesP), RAD_SCH_ARR(kNemoTp4CandidatesO), "Score one contiguous quarter of the replicated index and return logical token IDs with full precision scores." },
     { "nemo_tp4_key_merge", RAD_SCH_ARR(kRadSp_218), RAD_SCH_ARR(kNemoTp4KeyMergeO), "Select up to 2048 slots directly from the four contiguous candidate lists." },

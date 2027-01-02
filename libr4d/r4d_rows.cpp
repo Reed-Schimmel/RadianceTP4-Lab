@@ -1749,6 +1749,8 @@ static const RadConstraint cNemoTp4Candidates[] = { C_GE("M", 1), C_LE("M", 256)
 static const RadConstraint cNemoTp4Keys[] = { C_GE("M", 1), C_LE("M", 16),
                                                C_GE("stripe", 0), C_LE("stripe", 3) };
 static const RadConstraint cNemoTp4KeyMerge[] = { C_GE("M", 1), C_LE("M", 16) };
+static const RadConstraint cNemoTp4CyclicMerge[] = { C_GE("M", 1), C_LE("M", 256),
+                                                     C_GE("block_size", 1), C_LE("block_size", 16) };
 static const RadConstraint cNemoTp4Merge[] = { C_GE("M", 1), C_LE("M", 256) };
 static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_GE("block_size", 1) };
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
@@ -3689,6 +3691,9 @@ ROW_DEV_NOTUNE("nemo_tp4_key_candidates", "nemo_tp4_key_candidates", "attn",
 ROW_DEV_NOTUNE("nemo_tp4_key_merge", "nemo_tp4_key_merge", "attn",
     "merge local top 2048 lists", "four contiguous key shards", "FP32 pairs, I32 slots",
     R4D_PRIO_ONLY, cNemoTp4KeyMerge, r4d_rad_nemo_tp4_key_merge, nullptr, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("nemo_tp4_cyclic_merge", "nemo_tp4_cyclic_merge", "attn",
+    "compact cyclic merge of 8192 pairs", "four cyclic key shards, logical-ID order", "FP32 pairs, I32 slots",
+    R4D_PRIO_ONLY, cNemoTp4CyclicMerge, r4d_rad_nemo_tp4_cyclic_merge, nullptr, nullptr, nullptr, nullptr),
 ROW_DEV_NOTUNE("nemo_tp4_merge_plane", "nemo_tp4_merge_plane", "attn",
     "restore logical token order", "2048 candidates per rank", "I32 ids, FP32 scores",
     R4D_PRIO_ONLY, cNemoTp4Merge, r4d_rad_nemo_tp4_merge_plane, nullptr, nullptr, nullptr, nullptr),

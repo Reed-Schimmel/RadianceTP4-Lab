@@ -144,11 +144,15 @@ struct Sdsa {
         return kRowShardMin;
     }
     static int64_t shard_run_rows(int64_t rows) { return 4 * ((rows + 15) / 16); }
+    static bool striped_ref_merge_enabled() {
+        const char* e = std::getenv("RAD_NEMO_STRIPED_REF_MERGE");
+        return e && !std::strcmp(e, "1");
+    }
 
     /* Scratch shared by the eight layers (declare_wire once, then each layer's declare). */
     struct Wire {
         // Opt-in TP4 scratch. Keep each rank's pages, slots and heat maps independent.
-        bool striped = false, shared = false, distributed = false;
+        bool striped = false, striped_compact = false, shared = false, distributed = false;
         rad_buf row_slots = 0, row_lengths = 0, row_cu = 0;
         rad_buf local_map = 0, local_len = 0, logical_bt = 0, pairs = 0, gathered = 0;
         rad_buf marker = 0, publication = 0;
@@ -372,8 +376,11 @@ struct Sdsa {
             }
         } else if (w->striped) {
             if (!rad_op_declared(b, "nemo_tp4_index_store") ||
-                !rad_op_declared(b, "nemo_tp4_candidates") ||
-                !rad_op_declared(b, "nemo_tp4_merge_plane")) return RAD_E_UNSUPPORTED;
+                !rad_op_declared(b, "nemo_tp4_candidates")) return RAD_E_UNSUPPORTED;
+            w->striped_compact = !striped_ref_merge_enabled() &&
+                                 rad_op_declared(b, "nemo_tp4_cyclic_merge");
+            if (!w->striped_compact && !rad_op_declared(b, "nemo_tp4_merge_plane"))
+                return RAD_E_UNSUPPORTED;
         }
         if (w->striped || w->distributed) {
             const int64_t rows = w->striped ? sc_rows : kDecodeRows;
@@ -398,7 +405,9 @@ struct Sdsa {
         w->iqs    = decl_b(b, nm.f("sdsa.iqs"), RAD_F32, { T * idx_heads, 1 });
         w->kw     = decl_b(b, nm.f("sdsa.kw"), RAD_BF16, { T, idx_kw });
         w->gate   = decl_b(b, nm.f("sdsa.gate"), RAD_F32, { T, idx_heads });
-        w->scores = decl_b(b, nm.f("sdsa.scores"), RAD_F32, { sc_rows * sc_cols });
+        const int64_t score_elems = w->striped_compact ? (sc_rows * (sc_cols / 4))
+                                                       : (sc_rows * sc_cols);
+        w->scores = decl_b(b, nm.f("sdsa.scores"), RAD_F32, { score_elems });
         w->slots  = decl_b(b, nm.f("sdsa.slots"), RAD_I32, { pad_T, kTopk });
         w->length = decl_b(b, nm.f("sdsa.length"), RAD_I32, { pad_T });
         if (row_shard) {
@@ -787,8 +796,14 @@ struct Sdsa {
                 RAD_PARAMS(RAD_INT("world_size", 4), RAD_RANGE("numel", 2*kTopk, rows*2*kTopk),
                            RAD_STR("dtype", "f32")), RAD_NOWEIGHTS), { w.pairs }, { w.gathered });
             if (w.striped) {
-                op_merge = rw(b, RAD_OP(b, "nemo_tp4_merge_plane",
-                    RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS), { w.gathered }, { w.scores });
+                if (w.striped_compact) {
+                    op_merge = rw(b, RAD_OP(b, "nemo_tp4_cyclic_merge",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("block_size", core_bs)),
+                        RAD_NOWEIGHTS), { w.gathered }, { w.slots, w.length });
+                } else {
+                    op_merge = rw(b, RAD_OP(b, "nemo_tp4_merge_plane",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS), { w.gathered }, { w.scores });
+                }
             } else {
                 op_merge = rw(b, RAD_OP(b, "nemo_tp4_key_merge",
                     RAD_PARAMS(RAD_RANGE("M", 1, rows)), RAD_NOWEIGHTS), { w.gathered }, { w.slots, w.length });
@@ -796,13 +811,15 @@ struct Sdsa {
             if (!op_candidates || !op_gather || !op_merge) return RAD_E_INVAL;
             if (multi_chunk) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(w.cu_part)));
-                if (w.distributed) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(w.cu_part)));
+                if (w.distributed || w.striped_compact)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(w.cu_part)));
             }
             if (prune) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(pos_pruned)));
                 if (prune_fused_gate)
                     RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(gate_pruned)));
-                if (w.distributed) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(pos_pruned)));
+                if (w.distributed || w.striped_compact)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(pos_pruned)));
             }
         }
         if (!w.striped) {
@@ -1009,8 +1026,9 @@ struct Sdsa {
     }
 
     // Only the best K candidates from each rank can be in the global top K.
-    // Contiguous quarters can be merged directly in rank order. Cyclic stripes
-    // must first restore logical order for the stock selector's tie breaking.
+    // Contiguous quarters merge in rank order; cyclic stripes compact-merge the
+    // 8,192 gathered pairs in global logical-ID order (retaining merge_plane as
+    // an opt-in reference oracle via RAD_NEMO_STRIPED_REF_MERGE=1).
     void key_select(RadCtx* ctx, const RadKVGroupBatch* cb, const RadKVGroupBatch* ib,
                     int64_t first, int64_t rows, int64_t seqs, RadOperand pos, RadOperand cu,
                     RadOperand gate) const {
@@ -1025,7 +1043,7 @@ struct Sdsa {
                     brows(w.local_map, rows), brows(w.local_len, rows),
                     bcol(w.logical_bt, 0, w.striped ? pages : pages / 4, seqs));
         RAD_ISSUE_N(ctx, op_gather, rows * 2 * kTopk, brows(w.pairs, rows), brows(w.gathered, 4 * rows));
-        if (w.distributed) {
+        if (w.distributed || w.striped_compact) {
             RAD_ISSUE_N(ctx, op_merge, rows, brows(w.gathered, 4 * rows),
                         praw2(cb->block_table, RAD_I32, seqs, cb->block_table_pitch), pos, cu,
                         brow_slice(w.slots, first, rows, kTopk), brow_slice(w.length, first, rows, 1));

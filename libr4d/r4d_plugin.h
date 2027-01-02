@@ -1005,6 +1005,7 @@ int r4d_shape_hca_compress(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_hca_attn(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_nemo_tp4_index_store(const RadArgs*, RadStream);
 int r4d_rad_nemo_tp4_candidates(const RadArgs*, RadStream);
+int r4d_rad_nemo_tp4_cyclic_merge(const RadArgs*, RadStream);
 int r4d_rad_nemo_tp4_key_candidates(const RadArgs*, RadStream);
 int r4d_rad_nemo_tp4_key_merge(const RadArgs*, RadStream);
 int r4d_rad_nemo_tp4_merge_plane(const RadArgs*, RadStream);

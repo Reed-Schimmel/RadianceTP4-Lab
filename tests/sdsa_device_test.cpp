@@ -903,14 +903,16 @@ void indexer_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, i
 // the oracle. The two sequences have different lengths and page maps. One query
 // forces all ties.
 void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch,
-                   int idx_heads = IDX_H, int custom_N = 0) {
+                   int idx_heads = IDX_H, int custom_N = 0, bool perf = false) {
     const auto* store = gpu.row("dsa_index_store_fp8");
     const auto* local_store = gpu.row("nemo_tp4_index_store");
     const auto* candidates = gpu.row(contiguous ? "nemo_tp4_key_candidates" : "nemo_tp4_candidates");
     const auto* merge = gpu.row(contiguous ? "nemo_tp4_key_merge" : "nemo_tp4_merge_plane");
+    const auto* cyclic_merge = contiguous ? nullptr : gpu.row("nemo_tp4_cyclic_merge");
     const auto* score = gpu.row(idx_heads == 4 ? "dsa_token_score_fp8_h4" : "dsa_token_score_fp8");
     const auto* select = gpu.row("dsa_token_select_nemo_i32");
-    if (!store || !local_store || !candidates || !merge || !score || !select) {
+    if (!store || !local_store || !candidates || !merge || !score || !select ||
+        (!contiguous && !cyclic_merge)) {
         report("Nemo TP4", false, "missing row");
         return;
     }
@@ -1005,6 +1007,7 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch,
         ok &= run(merge, {gathered, tensor(dmerged.p, RAD_F32, {m64*n64})}, {pint("M", 256)},
                   nullptr, 0, 0, 4) == RAD_OK;
     }
+    std::string extra;
     for (int bs : {1, 16}) {
         if (contiguous && bs != BS) continue;
         std::vector<int32_t> core((size_t)(2*n64/bs));
@@ -1027,13 +1030,44 @@ void nemo_tp4_case(const KernelPlugin& gpu, bool contiguous, bool split_scratch,
                       {pint("M", 16)}, nullptr, 0, 0, 4) == RAD_OK;
             ok &= expected == std::make_pair(ids.get(), len.get());
         } else {
+            /* 1. Reference merge_plane + dsa_token_select_nemo_i32 oracle. */
             ok &= expected == choose(dmerged);
+            /* 2. Compact 8,192-pair cyclic_merge must be bit-identical slot-for-slot. */
+            ids.put(zero(m64*TOPK*4));
+            len.put(zero(m64*4));
+            const std::vector<RadTensor> cm_t = {
+                gathered, tensor(dcore.p, RAD_I32, {2, n64/bs}), pos, cu,
+                tensor(ids.p, RAD_I32, {M, TOPK}), tensor(len.p, RAD_I32, {M}) };
+            const std::vector<RadParam> cm_p = { pint("M", 256), pint("block_size", bs) };
+            ok &= run(cyclic_merge, cm_t, { pint("M", 256), pint("block_size", 3) },
+                      nullptr, 0, 0, 4) == RAD_E_SHAPE;
+            ok &= run(cyclic_merge, cm_t, cm_p, nullptr, 0, 0, 4) == RAD_OK;
+            ok &= expected == std::make_pair(ids.get(), len.get());
+            if (perf && bs == 1) {
+                Timer tm;
+                const double ref_us = tm.us([&] {
+                    (void)run(merge, {gathered, tensor(dmerged.p, RAD_F32, {m64*n64})},
+                              {pint("M", 256)}, nullptr, 0, 0, 4);
+                    (void)run(select, {tensor(dmerged.p, RAD_F32, {m64*n64}),
+                                       tensor(dcore.p, RAD_I32, {2, n64/bs}), pos, cu,
+                                       tensor(ids.p, RAD_I32, {M, TOPK}),
+                                       tensor(len.p, RAD_I32, {M})},
+                              {pint("M", M), pint("topk", TOPK), pint("window", 0),
+                               pint("block_size", bs), pint("seqs", 2)});
+                }, 10);
+                const double cmp_us = tm.us([&] {
+                    (void)run(cyclic_merge, cm_t, cm_p, nullptr, 0, 0, 4);
+                }, 20);
+                extra = fmt("  ref=%.1f us compact=%.1f us (%.1fx)", ref_us, cmp_us,
+                            cmp_us > 0.0 ? ref_us / cmp_us : 0.0);
+            }
         }
     }
     report(fmt("%s TP4 %s (h=%d, N=%d)", idx_heads == 8 ? "Flash" : "Nano",
-               contiguous ? "contiguous keys + direct merge" : "cyclic index + exact top-k",
+               contiguous ? "contiguous keys + direct merge" : "cyclic index + ref & compact merge",
                idx_heads, N),
-           ok, fmt("ragged two-sequence batch, ties, missing pages, scratch=%d", int(split_scratch)));
+           ok, fmt("ragged two-sequence batch, ties, missing pages, scratch=%d%s",
+                   int(split_scratch), extra.c_str()));
 }
 
 /* ====================================================================== selection */
@@ -1221,6 +1255,12 @@ int main(int argc, char** argv) {
                            { { "M", M }, { "head_dim", 256 }, { "n_head_kv", 1 }, { "block_size", 1 } },
                            { { "kv_dtype", "fp8_ds" } });
         }
+        if (r4d.row("nemo_tp4_cyclic_merge") && M <= 256) {
+            selection_case(r4d, "nemo_tp4_cyclic_merge", "nemo_tp4_cyclic_merge",
+                           { { "M", M }, { "block_size", 1 } }, {});
+            selection_case(r4d, "nemo_tp4_cyclic_merge", "nemo_tp4_cyclic_merge",
+                           { { "M", M }, { "block_size", 16 } }, {});
+        }
         selection_case(r4d, "dsa_quant", "dsa_quant_pow2_e4m3", { { "M", M * 4 }, { "n", 128 } },
                        { { "dtype", "bf16" } });
         selection_case(r4d, "dsa_index_store", "dsa_index_store_fp8",
@@ -1252,13 +1292,13 @@ int main(int argc, char** argv) {
     }
 
     if (r4d.row("nemo_tp4_candidates")) {
-        nemo_tp4_case(r4d, false, false, 4);
-        nemo_tp4_case(r4d, false, true,  4);
-        nemo_tp4_case(r4d, true,  false, 4);
-        nemo_tp4_case(r4d, true,  true,  4);
-        nemo_tp4_case(r4d, false, false, 8);
-        nemo_tp4_case(r4d, false, true,  8);
-        nemo_tp4_case(r4d, false, true,  8, 1048576);
+        nemo_tp4_case(r4d, false, false, 4, 0, perf);
+        nemo_tp4_case(r4d, false, true,  4, 0, perf);
+        nemo_tp4_case(r4d, true,  false, 4, 0, perf);
+        nemo_tp4_case(r4d, true,  true,  4, 0, perf);
+        nemo_tp4_case(r4d, false, false, 8, 0, perf);
+        nemo_tp4_case(r4d, false, true,  8, 0, perf);
+        nemo_tp4_case(r4d, false, true,  8, 1048576, perf);
     }
 
     std::printf("mqa_attn_sparse\n");

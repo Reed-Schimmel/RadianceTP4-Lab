@@ -100,6 +100,247 @@ __global__ void scatter(const float* gathered, float* out, int rows, int cols) {
         if (id >= 0 && id < cols) out[(long)row * cols + id] = p[i + kK];
     }
 }
+
+__device__ __forceinline__ void sel_bin_prefix(const uint32_t* hist, uint32_t* pref, uint32_t* wt) {
+    const int t = (int)threadIdx.x, lane = t & 31, wave = t >> 5;
+    uint32_t x = 0;
+    if (t < kSelBins) {
+        x = r4d_wave_prefix_u32(hist[t], lane);
+        if (lane == 31) wt[wave] = x;
+    }
+    lds_barrier();
+    if (t < kSelBins) {
+        uint32_t below = 0;
+        for (int w = 0; w < wave; ++w) below += wt[w];
+        pref[t] = x + below;
+    }
+    lds_barrier();
+}
+
+// Compact 8,192-pair cyclic merge: finds exact global top-2048 threshold over the four ranks'
+// gathered (logical_id, score) pairs, breaks threshold ties by smallest global logical token ID,
+// and emits hi tokens ascending followed by kept tie tokens ascending — bit-identical to
+// nemo_tp4_merge_plane + dsa_token_select_nemo while using 10.25 KiB LDS and zero plane clear.
+template <int FixedBs>
+__global__ __launch_bounds__(kSelThreads) void cyclic_merge(
+    const float* __restrict__ pairs, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int M, int max_tok, int bs, int nseq, long bt_rs) {
+    __shared__ uint32_t hist[kSelBins];
+    __shared__ uint32_t suf[kSelBins];
+    __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t sh_sel[kK];
+    __shared__ uint32_t sh_T, sh_need, sh_eq_cnt, sh_out, sh_eq_taken;
+    __shared__ int      sh_seq;
+
+    const int m = (int)blockIdx.x;
+    if (m >= M) return;
+    const int t = (int)threadIdx.x;
+    const int lane = t & 31;
+
+    if (t == 0) sh_seq = -1;
+    lds_barrier();
+    for (int i = t; i < nseq; i += kSelThreads)
+        if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
+    lds_barrier();
+
+    const int seq = sh_seq;
+    const int p = (seq >= 0) ? pos[m] : -1;
+    int32_t* ou = slots + (size_t)m * (size_t)kK;
+
+    if (seq < 0 || p < 0) {
+        for (int i = t; i < kK; i += kSelThreads) ou[i] = -1;
+        if (t == 0) length[m] = 0;
+        return;
+    }
+
+    const int lim = (p + 1 < max_tok) ? (p + 1) : max_tok;
+    const int32_t* tb = bt + (size_t)seq * (size_t)bt_rs;
+
+    uint32_t my_key[32];
+    uint32_t my_tok[32];
+#pragma unroll
+    for (int r = 0; r < kRanks; ++r) {
+        const float* pr = pairs + ((size_t)r * (size_t)M + (size_t)m) * (size_t)(2 * kK);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int u = r * 8 + k;
+            const int j = k * kSelThreads + t;
+            const float fid = pr[j];
+            const float fsc = pr[j + kK];
+            uint32_t key = 0u;
+            uint32_t tok_u = 0u;
+            if (fid >= 0.0f && fid < (float)lim) {
+                const int tok = (int)fid;
+                if (tok >= 0 && tok < lim) {
+                    int32_t pg = -1;
+                    if constexpr (FixedBs == 1) pg = tb[tok];
+                    else if constexpr (FixedBs == kPage) pg = tb[tok >> 4];
+                    else pg = tb[tok / bs];
+                    if (pg >= 0) {
+                        key = dsa_key_from_f32(fsc);
+                        tok_u = (uint32_t)tok;
+                    }
+                }
+            }
+            my_key[u] = key;
+            my_tok[u] = tok_u;
+        }
+    }
+
+    // Phase 1: 4-pass 8-bit radix search for exact threshold T and tie budget `need`.
+    uint32_t fixed = 0u, want = (uint32_t)kK;
+    bool every = false;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0u;
+        lds_barrier();
+        const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+#pragma unroll
+        for (int u = 0; u < 32; ++u) {
+            const uint32_t k = my_key[u];
+            if (k != 0u && (k & mask) == (fixed & mask))
+                atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        lds_barrier();
+        sel_bin_suffix(hist, suf, wsum);
+        if (t == 0) {
+            sh_T = fixed;
+            sh_need = want - suf[0];
+            if (shift == 0) sh_eq_cnt = 0u;
+        }
+        lds_barrier();
+        {
+            const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+            if (suf[t] >= want && after < want) {
+                sh_T = fixed | ((uint32_t)t << shift);
+                sh_need = want - after;
+                if (shift == 0) sh_eq_cnt = hist[t];
+            }
+        }
+        lds_barrier();
+        every = (shift == 24) && (suf[0] <= want);
+        fixed = every ? 0u : sh_T;
+        want = sh_need;
+        if (every) break;
+    }
+    const uint32_t T = fixed;
+    const uint32_t need = want;
+
+    // Phase 1b: if more candidates tie at T than `need`, find the exact `need`-th smallest
+    // 20-bit global logical token ID among `key == T` via 3-pass prefix radix search.
+    uint32_t tok_cutoff = 0xFFFFFFFFu;
+    uint32_t eq_tie_need = 0u;
+    if (!every && sh_eq_cnt > need) {
+        uint32_t tok_fixed = 0u, tok_want = need;
+        for (int shift = 16; shift >= 0; shift -= 8) {
+            hist[t] = 0u;
+            lds_barrier();
+            const uint32_t mask = (shift == 16) ? 0u : (0xFFFFFFFFu << (shift + 8));
+#pragma unroll
+            for (int u = 0; u < 32; ++u) {
+                if (my_key[u] == T && (my_tok[u] & mask) == (tok_fixed & mask))
+                    atomicAdd(&hist[(my_tok[u] >> shift) & 255u], 1u);
+            }
+            lds_barrier();
+            sel_bin_prefix(hist, suf, wsum);
+            {
+                const uint32_t before = (t > 0) ? suf[t - 1] : 0u;
+                if (before < tok_want && suf[t] >= tok_want) {
+                    sh_T = tok_fixed | ((uint32_t)t << shift);
+                    sh_need = tok_want - before;
+                }
+            }
+            lds_barrier();
+            tok_fixed = sh_T;
+            tok_want = sh_need;
+        }
+        tok_cutoff = tok_fixed;
+        eq_tie_need = tok_want;
+    }
+
+    // Phase 2: pack winning tokens into sh_sel[0..total-1] with bit 20 = 0 (hi) or 1 (eq).
+    if (t == 0) {
+        sh_out = 0u;
+        sh_eq_taken = 0u;
+    }
+    lds_barrier();
+
+#pragma unroll
+    for (int u = 0; u < 32; ++u) {
+        const uint32_t k = my_key[u];
+        const uint32_t tok = my_tok[u];
+        const bool is_hi = (k != 0u) && (every || k > T);
+        const bool is_eq_lt = (!every) && (k == T) && (tok < tok_cutoff);
+        const bool is_eq_at = (!every) && (k == T) && (tok == tok_cutoff);
+        const bool take = is_hi || is_eq_lt;
+        const unsigned long long mask = __ballot(take);
+        if (mask != 0ull) {
+            uint32_t base = 0u;
+            if (lane == 0) base = atomicAdd(&sh_out, (uint32_t)__popcll(mask));
+            base = (uint32_t)__builtin_amdgcn_readlane((int)base, 0);
+            if (take) {
+                const uint32_t dst = base + (uint32_t)__popcll(mask & ((1ull << lane) - 1ull));
+                if (dst < (uint32_t)kK)
+                    sh_sel[dst] = is_hi ? tok : (0x100000u | tok);
+            }
+        }
+        if (is_eq_at) {
+            if (atomicAdd(&sh_eq_taken, 1u) < eq_tie_need) {
+                const uint32_t dst = atomicAdd(&sh_out, 1u);
+                if (dst < (uint32_t)kK) sh_sel[dst] = 0x100000u | tok;
+            }
+        }
+    }
+    lds_barrier();
+
+    // Phase 3: in-place bitonic sort in LDS puts hi ascending then eq ascending.
+    const uint32_t total = (sh_out < (uint32_t)kK) ? sh_out : (uint32_t)kK;
+    if (total > 1u) {
+        uint32_t n_sort = 1u;
+        while (n_sort < total) n_sort <<= 1;
+        for (int i = (int)total + t; i < (int)n_sort; i += kSelThreads)
+            sh_sel[i] = 0xFFFFFFFFu;
+        lds_barrier();
+        const int half = (int)(n_sort >> 1);
+        for (int k = 2; k <= (int)n_sort; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int p_idx = t; p_idx < half; p_idx += kSelThreads) {
+                    const int lo = ((p_idx & ~(j - 1)) << 1) | (p_idx & (j - 1));
+                    const int hi = lo | j;
+                    const uint32_t a = sh_sel[lo];
+                    const uint32_t b = sh_sel[hi];
+                    const bool dir = ((lo & k) == 0);
+                    if ((a > b) == dir) {
+                        sh_sel[lo] = b;
+                        sh_sel[hi] = a;
+                    }
+                }
+                lds_barrier();
+            }
+        }
+    }
+
+    // Phase 4: translate sorted global logical token IDs to physical core KV slots.
+    for (int i = t; i < kK; i += kSelThreads) {
+        int32_t sl = -1;
+        if (i < (int)total) {
+            const int tok = (int)(sh_sel[i] & 0xFFFFFu);
+            if constexpr (FixedBs == 1) {
+                const int32_t pg = tb[tok];
+                sl = (pg >= 0) ? pg : -1;
+            } else if constexpr (FixedBs == kPage) {
+                const int32_t pg = tb[tok >> 4];
+                sl = (pg >= 0) ? (int32_t)((pg << 4) | (tok & 15)) : -1;
+            } else {
+                const int32_t pg = tb[tok / bs];
+                sl = (pg >= 0) ? (int32_t)(pg * bs + (tok % bs)) : -1;
+            }
+        }
+        ou[i] = sl;
+    }
+    if (t == 0) length[m] = (int32_t)total;
+}
 } // namespace nemo_tp4
 
 extern "C" int r4d_rad_nemo_tp4_index_store(const RadArgs* a, RadStream s) {
@@ -229,6 +470,44 @@ extern "C" int r4d_rad_nemo_tp4_key_merge(const RadArgs* a, RadStream s) {
                     (const int32_t*)pos.data, (const int32_t*)cu.data, (int32_t*)slots.data,
                     (int32_t*)length.data, (int)rows, (int)pages, kPage, kK, 0, (int)seqs, n,
                     (long)pairs.stride[0], (long)bt.stride[0], 1L, (long)slots.stride[0], 1L, 1L, 1L, n);
+}
+
+extern "C" int r4d_rad_nemo_tp4_cyclic_merge(const RadArgs* a, RadStream s) {
+    using namespace nemo_tp4;
+    if (!a || !a->t || a->n_t != 6) return R4D_NO(RAD_E_INVAL);
+    for (int i = 0; i < 6; ++i) if (!a->t[i].data) return R4D_NO(RAD_E_INVAL);
+    const auto &pairs = a->t[0], &bt = a->t[1], &pos = a->t[2], &cu = a->t[3],
+               &slots = a->t[4], &length = a->t[5];
+    const long rows = pos.shape[0], seqs = bt.shape[0], pages = bt.shape[1];
+    const int bs = (int)r4d_geti_or(a, "block_size", 0);
+    if (a->world_size != kRanks || a->rank < 0 || a->rank >= kRanks ||
+        rows < 1 || rows > 256 || rows > r4d_geti_or(a, "M", 0) || !packed_pairs(pairs, rows * kRanks) ||
+        seqs < 1 || seqs > 65535 || bs < 1 || bs > kPage || (kPage % bs) != 0 ||
+        pages < 1 || pages > kMaxCtx / bs || (pages * bs) % kPage != 0 ||
+        !is_i32(&bt) || bt.rank != 2 || bt.stride[1] != 1 || bt.stride[0] < pages ||
+        !i32_vector(pos, rows) || !i32_vector(cu, seqs + 1) || !i32_vector(length, rows) ||
+        !is_i32(&slots) || slots.rank != 2 || slots.shape[0] != rows || slots.shape[1] != kK ||
+        slots.stride[0] != kK || slots.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    const int max_tok = (int)(pages * bs);
+    if (bs == 1) {
+        return R4D_EMIT(s, nemo_tp4::cyclic_merge<1>, dim3((unsigned)rows), dim3(kSelThreads), 0,
+                        (const float*)pairs.data, (const int32_t*)bt.data,
+                        (const int32_t*)pos.data, (const int32_t*)cu.data,
+                        (int32_t*)slots.data, (int32_t*)length.data,
+                        (int)rows, max_tok, 1, (int)seqs, (long)bt.stride[0]);
+    }
+    if (bs == kPage) {
+        return R4D_EMIT(s, nemo_tp4::cyclic_merge<kPage>, dim3((unsigned)rows), dim3(kSelThreads), 0,
+                        (const float*)pairs.data, (const int32_t*)bt.data,
+                        (const int32_t*)pos.data, (const int32_t*)cu.data,
+                        (int32_t*)slots.data, (int32_t*)length.data,
+                        (int)rows, max_tok, kPage, (int)seqs, (long)bt.stride[0]);
+    }
+    return R4D_EMIT(s, nemo_tp4::cyclic_merge<0>, dim3((unsigned)rows), dim3(kSelThreads), 0,
+                    (const float*)pairs.data, (const int32_t*)bt.data,
+                    (const int32_t*)pos.data, (const int32_t*)cu.data,
+                    (int32_t*)slots.data, (int32_t*)length.data,
+                    (int)rows, max_tok, bs, (int)seqs, (long)bt.stride[0]);
 }
 
 extern "C" int r4d_rad_nemo_tp4_merge_plane(const RadArgs* a, RadStream s) {

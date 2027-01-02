@@ -950,10 +950,14 @@ struct Tp4Options {
     const char* distributed = "RAD_NEMO_DISTRIBUTED";
     bool had_distributed = std::getenv(distributed);
     std::string old_distributed = had_distributed ? std::getenv(distributed) : "";
-    Tp4Options(bool stripe, bool share, bool split = false) {
+    const char* ref_merge = "RAD_NEMO_STRIPED_REF_MERGE";
+    bool had_ref_merge = std::getenv(ref_merge);
+    std::string old_ref_merge = had_ref_merge ? std::getenv(ref_merge) : "";
+    Tp4Options(bool stripe, bool share, bool split = false, bool ref_striped = false) {
         setenv(distributed, split ? "1" : "0", 1);
         setenv(shard, stripe ? "1" : "0", 1);
         setenv(mirror, share ? "1" : "0", 1);
+        setenv(ref_merge, ref_striped ? "1" : "0", 1);
     }
     ~Tp4Options() {
         if (had_distributed) setenv(distributed, old_distributed.c_str(), 1);
@@ -962,47 +966,70 @@ struct Tp4Options {
         else unsetenv(shard);
         if (had_mirror) setenv(mirror, old_mirror.c_str(), 1);
         else unsetenv(mirror);
+        if (had_ref_merge) setenv(ref_merge, old_ref_merge.c_str(), 1);
+        else unsetenv(ref_merge);
     }
 };
 } // namespace
 
 TEST(nemo_tp4_stripes_own_one_quarter_index_and_merge_every_slice) {
-    for (int rank = 0; rank < 4; ++rank) {
-        const bool shared = rank % 2 == 0;
-        Tp4Options options(true, shared);
-        const bool q8 = rank >= 2;
-        Geom g = sdsa_geom(q8, 4, rank, 2048, 262144);
-        g.kv_resident = 4096;
-        g.kv_host_tokens = 262144;
-        Sdsa::Config cfg{};
-        cfg.fp8_kv = true;
-        auto x = build(g, q8, cfg);
-        REQUIRE(x);
-        const auto& index = x->b.kv_groups[x->caches.index - 1];
-        CHECK(!index.replicated);
-        CHECK(index.dense);
-        CHECK_EQ(rad_kv_group_row_elems(&index.d), 33);
-        CHECK_EQ(rad_kv_block_size(&x->b, x->caches.index), 16);
-        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_index_store"), "stripe"), rank);
-        CHECK_EQ(pint(find_op(x->b, "nemo_tp4_candidates"), "stripe"), rank);
-        if (shared) CHECK_EQ(pint(find_op(x->b, "kv_store_streamed"), "mirror_rank"), rank);
-        std::vector<std::string> ops;
-        run_step(*x, { 1 }, { 258 }, 260, &ops, 5000);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
-        /* 64 MiB score arena / 262144 cols = 64 rows a slice: 128 rows a rank = 2 slices a step,
-         * two steps of 512 rows over two layers = 10 full slices (plus the partial tail). */
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 10);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 10);
-        for (size_t i = 0; i < ops.size(); ++i) {
-            if (ops[i] != "nemo_tp4_candidates") continue;
-            REQUIRE(i + 3 < ops.size());
-            CHECK(ops[i+1] == "all_gather");
-            CHECK(ops[i+2] == "nemo_tp4_merge_plane");
-            CHECK(ops[i+3] == "dsa_token_select");
+    for (bool ref_merge : { false, true }) {
+        for (int rank = 0; rank < 4; ++rank) {
+            const bool shared = rank % 2 == 0;
+            Tp4Options options(true, shared, false, ref_merge);
+            const bool q8 = rank >= 2;
+            Geom g = sdsa_geom(q8, 4, rank, 2048, 262144);
+            g.kv_resident = 4096;
+            g.kv_host_tokens = 262144;
+            Sdsa::Config cfg{};
+            cfg.fp8_kv = true;
+            auto x = build(g, q8, cfg);
+            REQUIRE(x);
+            CHECK_EQ(x->w.striped_compact, !ref_merge);
+            const auto& index = x->b.kv_groups[x->caches.index - 1];
+            CHECK(!index.replicated);
+            CHECK(index.dense);
+            CHECK_EQ(rad_kv_group_row_elems(&index.d), 33);
+            CHECK_EQ(rad_kv_block_size(&x->b, x->caches.index), 16);
+            CHECK_EQ(pint(find_op(x->b, "nemo_tp4_index_store"), "stripe"), rank);
+            CHECK_EQ(pint(find_op(x->b, "nemo_tp4_candidates"), "stripe"), rank);
+            if (!ref_merge) {
+                const RecOp* cm = find_op(x->b, "nemo_tp4_cyclic_merge");
+                REQUIRE(cm);
+                CHECK_EQ(pint(cm, "block_size"), 1);
+            }
+            if (shared) CHECK_EQ(pint(find_op(x->b, "kv_store_streamed"), "mirror_rank"), rank);
+            std::vector<std::string> ops;
+            run_step(*x, { 1 }, { 258 }, 260, &ops, 5000);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
+            /* 64 rows a slice: 259 rows = 5 slices a layer, two layers = 10 slices. */
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 10);
+            if (ref_merge) {
+                CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 10);
+                CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_cyclic_merge"), 0);
+            } else {
+                CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_cyclic_merge"), 10);
+                CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_merge_plane"), 0);
+                CHECK_EQ(std::count(ops.begin(), ops.end(), "dsa_token_select"), 0);
+            }
+            for (size_t i = 0; i < ops.size(); ++i) {
+                if (ops[i] != "nemo_tp4_candidates") continue;
+                if (ref_merge) {
+                    REQUIRE(i + 3 < ops.size());
+                    CHECK(ops[i+1] == "all_gather");
+                    CHECK(ops[i+2] == "nemo_tp4_merge_plane");
+                    CHECK(ops[i+3] == "dsa_token_select");
+                } else {
+                    REQUIRE(i + 2 < ops.size());
+                    CHECK(ops[i+1] == "all_gather");
+                    CHECK(ops[i+2] == "nemo_tp4_cyclic_merge");
+                }
+            }
+            run_step(*x, {}, { 3 }, 3, &ops);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 0);
+            CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_cyclic_merge"), 0);
         }
-        run_step(*x, {}, { 3 }, 3, &ops);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_index_store"), 2);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "nemo_tp4_candidates"), 0);
     }
 }
 
@@ -1484,7 +1511,9 @@ TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
             const RecBuf* pairs = find_b(x.b, "sdsa.pairs");
             const RecBuf* gathered = find_b(x.b, "sdsa.gathered");
             REQUIRE(sbuf && lbt && pairs && gathered);
-            CHECK_EQ(sbuf->d.shape[0], tc.want_plane_rows * tc.max_ctx);
+            CHECK(x.w.striped_compact);
+            /* Compact cyclic merge only scores local quarter-plane: 64 MiB/card at 1M (was 256). */
+            CHECK_EQ(sbuf->d.shape[0], tc.want_plane_rows * (tc.max_ctx / 4));
             CHECK_EQ(lbt->d.shape[0], g.max_seqs);
             CHECK_EQ(lbt->d.shape[1], tc.max_ctx / Sdsa::kKvBlock);
             CHECK_EQ(pairs->d.shape[0], tc.want_plane_rows);
@@ -1509,11 +1538,14 @@ TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
             CHECK_EQ(rad_kv_block_size(&x.b, x.caches.core), tc.stream ? 1 : 16);
             const RecOp* cand = find_op(x.b, "nemo_tp4_candidates");
             const RecOp* ist = find_op(x.b, "nemo_tp4_index_store");
-            REQUIRE(cand && ist);
+            const RecOp* cm = find_op(x.b, "nemo_tp4_cyclic_merge");
+            REQUIRE(cand && ist && cm);
             CHECK_EQ(pint(cand, "stripe"), rank);
             CHECK_EQ(pint(cand, "heads"), 8);
             CHECK_EQ(pint(ist, "stripe"), rank);
+            CHECK_EQ(pint(cm, "block_size"), tc.stream ? 1 : 16);
             CHECK_EQ(count_op(x.b, "dsa_token_score"), 0);
+            CHECK_EQ(count_op(x.b, "nemo_tp4_merge_plane"), 0);
             if (tc.stream) {
                 const RecOp* sst = find_op(x.b, "kv_store_streamed");
                 REQUIRE(sst);
@@ -1558,15 +1590,17 @@ TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
             const int64_t want_slices = (tc.batch_rows + tc.want_plane_rows - 1) / tc.want_plane_rows;
             CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_index_store"), 1);
             CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_candidates"), want_slices);
-            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_merge_plane"), want_slices);
-            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "dsa_token_select"), want_slices);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_cyclic_merge"), want_slices);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "nemo_tp4_merge_plane"), 0);
+            CHECK_EQ(std::count(ops0.begin(), ops0.end(), "dsa_token_select"), 0);
             CHECK_EQ(std::count(ops0.begin(), ops0.end(), "kv_resolve"), tc.stream ? 1 : 0);
 
             /* Short-history take_all shortcut (<= 2048): stores index, skips candidates/merge. */
             const auto ops_short = run_one({ 4 }, 1024, 0);
             CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_index_store"), 1);
             CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_candidates"), 0);
-            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_merge_plane"), 0);
+            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "nemo_tp4_cyclic_merge"), 0);
+            CHECK_EQ(std::count(ops_short.begin(), ops_short.end(), "dsa_token_select"), 1);
 
             /* MTP passes: cache-only, tail1, and multi-sequence pruned. */
             const auto ops1 = run_one({ 16 }, (int)tc.live_ctx, 1);
@@ -1583,9 +1617,10 @@ TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
         else unsetenv("RADIANCE_SDSA_PRUNE_FUSED_GATE");
     }
 
-    /* Nano resident + RAD_NEMO_INDEX_SHARD=1 with RAD_NEMO_DISTRIBUTED unset stays 64 MiB. */
-    {
-        Tp4Options options(true, false, false);
+    /* Nano resident + RAD_NEMO_INDEX_SHARD=1 with RAD_NEMO_DISTRIBUTED unset:
+     * compact merge shrinks scores 4x (16 MiB); RAD_NEMO_STRIPED_REF_MERGE=1 keeps 64 MiB. */
+    for (bool ref_merge : { false, true }) {
+        Tp4Options options(true, false, false, ref_merge);
         unsetenv("RAD_NEMO_DISTRIBUTED");
         Geom g = sdsa_geom(true, 4, 0, 2048, 262144);
         g.kv_dtype = "i6r";
@@ -1593,17 +1628,39 @@ TEST(nemo_tp4_flash_striped_256k_512k_1m_and_short_contexts) {
         REQUIRE(x);
         const RecBuf* sbuf = find_b(x->b, "sdsa.scores");
         REQUIRE(sbuf);
-        CHECK_EQ(sbuf->d.shape[0], (int64_t)64 * 262144);
+        CHECK_EQ(x->w.striped_compact, !ref_merge);
+        CHECK_EQ(sbuf->d.shape[0], ref_merge ? (int64_t)64 * 262144 : (int64_t)64 * (262144 / 4));
+    }
+
+    /* Plugin without nemo_tp4_cyclic_merge falls back cleanly to nemo_tp4_merge_plane + 256 MiB. */
+    {
+        Tp4Options options(true, false, false, false);
+        Geom g = sdsa_geom(true, 4, 0, 2048, 1048576);
+        g.n_embd = Sdsa::kEmbdFlash;
+        g.n_head = g.n_head_all = Sdsa::kHeadsFlash;
+        g.kv_dtype = "i6r";
+        Built x;
+        sdsa_encs(x.b, true);
+        x.b.undeclared.insert("nemo_tp4_cyclic_merge");
+        x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
+        x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
+        REQUIRE_EQ(Sdsa::declare_wire(&x.b, x.nm, g, &x.w, Sdsa::kIdxHeadsFlash), RAD_OK);
+        CHECK(x.w.striped);
+        CHECK(!x.w.striped_compact);
+        const RecBuf* sbuf = find_b(x.b, "sdsa.scores");
+        REQUIRE(sbuf);
+        CHECK_EQ(sbuf->d.shape[0], (int64_t)64 * 1048576);
     }
 }
 
 TEST(nemo_tp4_flash_striped_rejects_invalid_configs_before_collectives) {
-    auto try_wire = [](Geom g, int64_t idx_heads, const char* drop_op,
-                       bool stripe, bool share, bool dist) {
-        Tp4Options options(stripe, share, dist);
+    auto try_wire = [](Geom g, int64_t idx_heads, std::initializer_list<const char*> drop_ops,
+                       bool stripe, bool share, bool dist, bool ref_merge = false) {
+        Tp4Options options(stripe, share, dist, ref_merge);
         Built x;
         sdsa_encs(x.b, true);
-        if (drop_op) x.b.undeclared.insert(drop_op);
+        for (const char* op : drop_ops) if (op) x.b.undeclared.insert(op);
         x.w.in.x = decl_b(&x.b, x.nm.f("in.x"), RAD_BF16, { g.max_tok, g.n_embd });
         CHECK_EQ(x.w.in.declare_trunk(&x.b, x.nm, g, "in", g.n_embd), RAD_OK);
         x.w.out = decl_b(&x.b, "out", RAD_BF16, { g.max_tok, g.n_embd });
@@ -1616,15 +1673,18 @@ TEST(nemo_tp4_flash_striped_rejects_invalid_configs_before_collectives) {
 
     /* Context > 1M, non-TP4, non-exact wire, missing kernels, and striped+distributed fail closed. */
     Geom over = base; over.max_ctx = 1048576 + 16;
-    CHECK_EQ(try_wire(over, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(over, 8, {}, true, false, false), RAD_E_UNSUPPORTED);
     Geom tp2 = base; tp2.world = 2; tp2.attn_world = 2;
-    CHECK_EQ(try_wire(tp2, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(tp2, 8, {}, true, false, false), RAD_E_UNSUPPORTED);
     Geom inexact = base; inexact.wire_exact = false;
-    CHECK_EQ(try_wire(inexact, 8, nullptr, true, false, false), RAD_E_UNSUPPORTED);
-    CHECK_EQ(try_wire(base, 8, "nemo_tp4_index_store", true, false, false), RAD_E_UNSUPPORTED);
-    CHECK_EQ(try_wire(base, 8, "nemo_tp4_candidates", true, false, false), RAD_E_UNSUPPORTED);
-    CHECK_EQ(try_wire(base, 8, "nemo_tp4_merge_plane", true, false, false), RAD_E_UNSUPPORTED);
-    CHECK_EQ(try_wire(base, 8, nullptr, true, false, true), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(inexact, 8, {}, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, { "nemo_tp4_index_store" }, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, { "nemo_tp4_candidates" }, true, false, false), RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, { "nemo_tp4_cyclic_merge", "nemo_tp4_merge_plane" }, true, false, false),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, { "nemo_tp4_merge_plane" }, true, false, false, true),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(try_wire(base, 8, {}, true, false, true), RAD_E_UNSUPPORTED);
 
     /* Mixed Flash trunk + incompatible MTP index heads or BF16 shared-mirror MTP fail closed. */
     {
@@ -1711,6 +1771,153 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
         for (size_t i = 0; i < valid.size(); ++i) (*out_slots)[i] = valid[i].slot;
     };
 
+    /* Exact dsa_token_select output order: hi (key > T) ascending by logical token ID, followed by
+     * kept eq (key == T) ascending by logical token ID, then -1 padded to kTopk. */
+    auto select_exact = [&](const std::vector<float>& scores, const std::vector<int32_t>& bt,
+                            int bs, int pos, int max_pages, std::vector<int32_t>* out_slots,
+                            int* out_len) {
+        struct Entry { uint32_t key; int id; int32_t slot; };
+        std::vector<Entry> valid;
+        const int lim = std::min<int>((int)scores.size() - 1, pos);
+        for (int tok = 0; tok <= lim; ++tok) {
+            const int pg = bt[(size_t)(tok / bs)];
+            if (pg < 0 || pg >= max_pages) continue;
+            const uint32_t key = dsa_key(scores[(size_t)tok]);
+            if (key == 0u) continue;
+            valid.push_back({ key, tok, pg * bs + (tok % bs) });
+        }
+        out_slots->assign(kTopk, -1);
+        if ((int)valid.size() <= kTopk) {
+            for (size_t i = 0; i < valid.size(); ++i) (*out_slots)[i] = valid[i].slot;
+            *out_len = (int)valid.size();
+            return;
+        }
+        std::vector<uint32_t> keys;
+        keys.reserve(valid.size());
+        for (const auto& e : valid) keys.push_back(e.key);
+        std::nth_element(keys.begin(), keys.begin() + (kTopk - 1), keys.end(), std::greater<uint32_t>());
+        const uint32_t T = keys[kTopk - 1];
+        std::vector<int32_t> hi_sl, eq_sl;
+        for (const auto& e : valid) {
+            if (e.key > T) hi_sl.push_back(e.slot);
+            else if (e.key == T) eq_sl.push_back(e.slot);
+        }
+        const int need = kTopk - (int)hi_sl.size();
+        int idx = 0;
+        for (int32_t s : hi_sl) (*out_slots)[idx++] = s;
+        for (int i = 0; i < need; ++i) (*out_slots)[idx++] = eq_sl[(size_t)i];
+        *out_len = kTopk;
+    };
+
+    /* Faithful CPU mirror of nemo_tp4::cyclic_merge (4-pass score radix -> 3-pass logical-ID tie
+     * radix -> bit-20 tag -> in-place bitonic sort -> core block-table translation). */
+    auto run_cyclic_merge = [&](const float pairs[4 * 2 * kTopk], const std::vector<int32_t>& bt,
+                                int bs, int max_tok, int pos, std::vector<int32_t>* out_slots,
+                                int* out_len) {
+        out_slots->assign(kTopk, -1);
+        if (pos < 0) { *out_len = 0; return; }
+        const int lim = std::min(pos + 1, max_tok);
+        std::vector<uint32_t> keys(4 * kTopk, 0u), toks(4 * kTopk, 0u);
+        for (int r = 0; r < 4; ++r) {
+            const float* pr = pairs + r * 2 * kTopk;
+            for (int j = 0; j < kTopk; ++j) {
+                const float fid = pr[j], fsc = pr[j + kTopk];
+                if (fid >= 0.0f && fid < (float)lim) {
+                    const int tok = (int)fid;
+                    if (tok >= 0 && tok < lim && bt[(size_t)(tok / bs)] >= 0) {
+                        keys[(size_t)(r * kTopk + j)] = dsa_key(fsc);
+                        toks[(size_t)(r * kTopk + j)] = (uint32_t)tok;
+                    }
+                }
+            }
+        }
+        uint32_t fixed = 0u, want = (uint32_t)kTopk, eq_cnt = 0u;
+        bool every = false;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            uint32_t hist[256] = {}, suf[256] = {};
+            const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+            for (int c = 0; c < 4 * kTopk; ++c)
+                if (keys[(size_t)c] != 0u && (keys[(size_t)c] & mask) == (fixed & mask))
+                    ++hist[(keys[(size_t)c] >> shift) & 255u];
+            uint32_t acc = 0u;
+            for (int b = 255; b >= 0; --b) { acc += hist[b]; suf[b] = acc; }
+            uint32_t next_T = fixed, next_need = want - suf[0];
+            if (shift == 0) eq_cnt = 0u;
+            for (int b = 0; b < 256; ++b) {
+                const uint32_t after = (b + 1 < 256) ? suf[b + 1] : 0u;
+                if (suf[b] >= want && after < want) {
+                    next_T = fixed | ((uint32_t)b << shift);
+                    next_need = want - after;
+                    if (shift == 0) eq_cnt = hist[b];
+                }
+            }
+            every = (shift == 24) && (suf[0] <= want);
+            fixed = every ? 0u : next_T;
+            want = next_need;
+            if (every) break;
+        }
+        const uint32_t T = fixed, need = want;
+        uint32_t tok_cutoff = 0xFFFFFFFFu, eq_tie_need = 0u;
+        if (!every && eq_cnt > need) {
+            uint32_t tf = 0u, tw = need;
+            for (int shift = 16; shift >= 0; shift -= 8) {
+                uint32_t hist[256] = {}, pref[256] = {};
+                const uint32_t mask = (shift == 16) ? 0u : (0xFFFFFFFFu << (shift + 8));
+                for (int c = 0; c < 4 * kTopk; ++c)
+                    if (keys[(size_t)c] == T && (toks[(size_t)c] & mask) == (tf & mask))
+                        ++hist[(toks[(size_t)c] >> shift) & 255u];
+                uint32_t acc = 0u;
+                for (int b = 0; b < 256; ++b) { acc += hist[b]; pref[b] = acc; }
+                for (int b = 0; b < 256; ++b) {
+                    const uint32_t before = (b > 0) ? pref[b - 1] : 0u;
+                    if (before < tw && pref[b] >= tw) {
+                        tf = tf | ((uint32_t)b << shift);
+                        tw = tw - before;
+                        break;
+                    }
+                }
+            }
+            tok_cutoff = tf;
+            eq_tie_need = tw;
+        }
+        std::vector<uint32_t> sel(kTopk, 0xFFFFFFFFu);
+        uint32_t out_n = 0u, eq_taken = 0u;
+        for (int c = 0; c < 4 * kTopk; ++c) {
+            const uint32_t k = keys[(size_t)c], tok = toks[(size_t)c];
+            const bool is_hi = (k != 0u) && (every || k > T);
+            const bool is_eq_lt = (!every) && (k == T) && (tok < tok_cutoff);
+            const bool is_eq_at = (!every) && (k == T) && (tok == tok_cutoff);
+            if (is_hi && out_n < (uint32_t)kTopk) sel[out_n++] = tok;
+            else if (is_eq_lt && out_n < (uint32_t)kTopk) sel[out_n++] = 0x100000u | tok;
+            else if (is_eq_at && eq_taken < eq_tie_need && out_n < (uint32_t)kTopk) {
+                ++eq_taken;
+                sel[out_n++] = 0x100000u | tok;
+            }
+        }
+        if (out_n > 1u) {
+            uint32_t n_sort = 1u;
+            while (n_sort < out_n) n_sort <<= 1;
+            const int half = (int)(n_sort >> 1);
+            for (int k = 2; k <= (int)n_sort; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int p_idx = 0; p_idx < half; ++p_idx) {
+                        const int lo = ((p_idx & ~(j - 1)) << 1) | (p_idx & (j - 1));
+                        const int hi = lo | j;
+                        const bool dir = ((lo & k) == 0);
+                        if ((sel[(size_t)lo] > sel[(size_t)hi]) == dir)
+                            std::swap(sel[(size_t)lo], sel[(size_t)hi]);
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; i < out_n; ++i) {
+            const int tok = (int)(sel[i] & 0xFFFFFu);
+            const int32_t pg = bt[(size_t)(tok / bs)];
+            (*out_slots)[i] = pg >= 0 ? (pg * bs + (tok % bs)) : -1;
+        }
+        *out_len = (int)out_n;
+    };
+
     /* Part 1: Exhaustive small/medium edge-case oracle (empty ranks, threshold ties, signed zero,
      * NaN/Inf, holes, out-of-range physical pages, resident bs=16 & streamed bs=1 core tables). */
     {
@@ -1763,13 +1970,18 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
         }
 
         for (int pos : { 0, 1, 2, 3, 4, 15, 16, 17, 2047, 2048, 2049, 4095, kCols - 1 }) {
-            /* 1. Replicated reference selection. */
-            std::vector<int32_t> ref_slots_16, ref_slots_1;
+            /* 1. Replicated reference selection (both set-sorted and exact dsa_token_select order). */
+            std::vector<int32_t> ref_slots_16, ref_slots_1, exact_16, exact_1;
+            int exact_len_16 = 0, exact_len_1 = 0;
             select_top(full_scores, core_bt_16, kPage, pos, kPoolPages, &ref_slots_16);
             select_top(full_scores, core_bt_1, 1, pos, kCols, &ref_slots_1);
+            select_exact(full_scores, core_bt_16, kPage, pos, kPoolPages, &exact_16, &exact_len_16);
+            select_exact(full_scores, core_bt_1, 1, pos, kCols, &exact_1, &exact_len_1);
 
-            /* 2. Cyclic TP4 striped pipeline: local candidates -> all_gather -> merge_plane -> select. */
+            /* 2. Cyclic TP4 striped pipeline: local candidates -> all_gather -> both merge_plane
+             *    and compact cyclic_merge -> slot-for-slot parity. */
             std::vector<float> merged(kCols, -INFINITY);
+            std::vector<float> gathered(4 * 2 * kTopk, -1.0f);
             for (int r = 0; r < 4; ++r) {
                 const int local_pos = pos >= r ? (pos - r) / 4 : -1;
                 std::vector<int32_t> logical_bt(kPages, -1);
@@ -1789,20 +2001,60 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
                 select_top(local_scores, logical_bt, kLocalPage, local_pos, kPages, &local_ids);
                 CHECK((int)local_ids.size() <= kTopk);
                 if (pos < r) CHECK(local_ids.empty()); /* empty rank check */
-                /* pack (F32 logical IDs) -> scatter into merged plane */
-                for (int lid : local_ids) {
+                float* pr = gathered.data() + r * 2 * kTopk;
+                std::fill(pr + kTopk, pr + 2 * kTopk, 0.0f);
+                /* pack (F32 logical IDs) -> gathered pairs & scatter into merged plane */
+                for (size_t idx = 0; idx < local_ids.size(); ++idx) {
+                    const int lid = local_ids[idx];
                     const float fid = (float)(r + 4 * lid);
                     const int gid = (int)fid;
                     REQUIRE(gid >= 0 && gid < kCols);
                     CHECK_EQ(gid, r + 4 * lid);
+                    pr[idx] = fid;
+                    pr[idx + kTopk] = local_scores[(size_t)lid];
                     merged[(size_t)gid] = local_scores[(size_t)lid];
                 }
             }
-            std::vector<int32_t> got_slots_16, got_slots_1;
+            std::vector<int32_t> got_slots_16, got_slots_1, cm_16, cm_1;
+            int cm_len_16 = 0, cm_len_1 = 0;
             select_top(merged, core_bt_16, kPage, pos, kPoolPages, &got_slots_16);
             select_top(merged, core_bt_1, 1, pos, kCols, &got_slots_1);
             CHECK(got_slots_16 == ref_slots_16);
             CHECK(got_slots_1 == ref_slots_1);
+            run_cyclic_merge(gathered.data(), core_bt_16, kPage, kCols, pos, &cm_16, &cm_len_16);
+            run_cyclic_merge(gathered.data(), core_bt_1, 1, kCols, pos, &cm_1, &cm_len_1);
+            CHECK_EQ(cm_len_16, exact_len_16);
+            CHECK_EQ(cm_len_1, exact_len_1);
+            CHECK(cm_16 == exact_16);
+            CHECK(cm_1 == exact_1);
+        }
+
+        /* All-ties stress case (all 8,192 candidates tie at 0.0f) + all-holes (0 valid). */
+        {
+            std::vector<float> zero_scores(kCols, 0.0f);
+            std::vector<float> gathered_zero(4 * 2 * kTopk, -1.0f);
+            for (int r = 0; r < 4; ++r) {
+                float* pr = gathered_zero.data() + r * 2 * kTopk;
+                std::fill(pr + kTopk, pr + 2 * kTopk, 0.0f);
+                int w = 0;
+                for (int tok = r; tok < kCols && w < kTopk; tok += 4) {
+                    if (core_bt_16[(size_t)(tok / kPage)] < 0) continue;
+                    pr[w] = (float)tok;
+                    pr[w + kTopk] = (tok & 1) ? -0.0f : +0.0f;
+                    ++w;
+                }
+            }
+            std::vector<int32_t> exact_16, cm_16, cm_empty;
+            int exact_len_16 = 0, cm_len_16 = 0, cm_empty_len = 0;
+            select_exact(zero_scores, core_bt_16, kPage, kCols - 1, kPoolPages, &exact_16, &exact_len_16);
+            run_cyclic_merge(gathered_zero.data(), core_bt_16, kPage, kCols, kCols - 1, &cm_16, &cm_len_16);
+            CHECK_EQ(cm_len_16, exact_len_16);
+            CHECK(cm_16 == exact_16);
+
+            std::vector<int32_t> all_holes(kPages, -1);
+            run_cyclic_merge(gathered_zero.data(), all_holes, kPage, kCols, kCols - 1, &cm_empty, &cm_empty_len);
+            CHECK_EQ(cm_empty_len, 0);
+            CHECK(cm_empty == std::vector<int32_t>(kTopk, -1));
         }
     }
 
@@ -1863,13 +2115,15 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
                 if (v < -4.0f) continue; /* background -5.0f cannot enter top 2048 here */
                 ref.push_back({ dsa_key(v), tok, phys * kPage + (tok % kPage) });
             }
+            const size_t ref_total = ref.size();
             if ((int)ref.size() > kTopk) {
                 std::nth_element(ref.begin(), ref.begin() + kTopk, ref.end(), cmp);
                 ref.resize(kTopk);
             }
             std::sort(ref.begin(), ref.end(), cmp);
 
-            /* Striped 4-rank local top-2048 -> F32 ID wire -> global top-2048. */
+            /* Striped 4-rank local top-2048 -> F32 ID wire -> global top-2048 & compact merge. */
+            std::vector<float> gathered_1m(4 * 2 * kTopk, -1.0f);
             for (int r = 0; r < 4; ++r) {
                 const int lpos = pos >= r ? (pos - r) / 4 : -1;
                 std::vector<Cand> loc;
@@ -1886,9 +2140,14 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
                     loc.resize(kTopk);
                 }
                 std::sort(loc.begin(), loc.end(), cmp);
-                for (const auto& e : loc) {
+                float* pr = gathered_1m.data() + r * 2 * kTopk;
+                std::fill(pr + kTopk, pr + 2 * kTopk, 0.0f);
+                for (size_t i = 0; i < loc.size(); ++i) {
+                    const auto& e = loc[i];
                     const int gid = (int)(float)(r + 4 * e.id);
                     CHECK_EQ(gid, r + 4 * e.id);
+                    pr[i] = (float)gid;
+                    pr[i + kTopk] = seq_scores[(size_t)gid];
                     const int phys = bt[3][(size_t)(gid / kPage)];
                     merged.push_back({ e.key, gid, phys * kPage + (gid % kPage) });
                 }
@@ -1903,6 +2162,27 @@ TEST(nemo_tp4_striped_deterministic_replicated_oracle) {
                 CHECK_EQ(merged[i].id, ref[i].id);
                 CHECK_EQ(merged[i].slot, ref[i].slot);
             }
+            /* Verify exact slot-for-slot output order of cyclic_merge at 65K..1M-1. */
+            std::vector<int32_t> exact_1m(kTopk, -1), cm_1m;
+            int cm_len_1m = 0;
+            if ((int)ref_total <= kTopk) {
+                std::vector<Cand> asc = ref;
+                std::sort(asc.begin(), asc.end(), [](const Cand& a, const Cand& b) { return a.id < b.id; });
+                for (size_t i = 0; i < asc.size(); ++i) exact_1m[i] = asc[i].slot;
+            } else {
+                const uint32_t T = ref.back().key;
+                std::vector<Cand> hi_c, eq_c;
+                for (const auto& c : ref) (c.key > T ? hi_c : eq_c).push_back(c);
+                auto by_id = [](const Cand& a, const Cand& b) { return a.id < b.id; };
+                std::sort(hi_c.begin(), hi_c.end(), by_id);
+                std::sort(eq_c.begin(), eq_c.end(), by_id);
+                size_t dst = 0;
+                for (const auto& c : hi_c) exact_1m[dst++] = c.slot;
+                for (const auto& c : eq_c) exact_1m[dst++] = c.slot;
+            }
+            run_cyclic_merge(gathered_1m.data(), bt[3], kPage, (int)N, pos, &cm_1m, &cm_len_1m);
+            CHECK_EQ(cm_len_1m, (int)ref.size());
+            CHECK(cm_1m == exact_1m);
         }
     }
 }
