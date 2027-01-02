@@ -37,11 +37,12 @@
  *     528-byte FP8 row (§5.1; Config::fp8_kv), which is what the model is served with in vLLM:
  *     an fp8 cache attends to K and V rounded to E4M3 at a power-of-two scale per 128.
  *
- * Tensor parallel: the 16 query heads split over the ranks (16 % world == 0); the one K/V head and
- * the whole indexer are replicated on every rank, as the reference does (§3, §8), with both caches
- * replicated groups by default. Nano can instead store logical index token 4j+r on rank r.
- * Each rank returns its exact top 2048, then a second selection restores global token order.
- * wo is column-sharded and its output all-reduced unless the caller takes the
+ * Tensor parallel: the 16 (Nano) or 32 (Flash) query heads split over the ranks
+ * (heads % world == 0); the one K/V head and the whole indexer are replicated on every rank, as
+ * the reference does (§3, §8), with both caches replicated groups by default. Under exact TP4
+ * (`RAD_NEMO_INDEX_SHARD=1`), Nano and Flash can instead store logical index token 4j+r on rank r
+ * (up to 1M context). Each rank returns its exact top 2048, then a second selection restores
+ * global token order. wo is column-sharded and its output all-reduced unless the caller takes the
  * reduction (Config::reduce_out). Attention-zero ranks (Geom::attn_world < world) are refused.
  *
  * Not reproduced (UNRESOLVED or owned elsewhere):
@@ -74,11 +75,12 @@ struct Sdsa {
     static constexpr int64_t kQDim     = kHeads * kHeadDim; /* 4096 */
     static constexpr int64_t kIdxHeads = 4;
     /* Flash 422B geometry (tests/mistrallarge5_test.cpp: n_embd 5632, n_head 32,
-     * dsa.n_heads 8). The distributed guards accept Nano or Flash (see
-     * distributed_default); the striped index shard remains Nano-only. */
+     * dsa.n_heads 8). Both distributed and cyclic striped TP4 index sharding accept Nano or
+     * Flash; striped indexing supports contexts up to kStripedMaxCtx (1M tokens). */
     static constexpr int64_t kEmbdFlash     = 5632;
     static constexpr int64_t kHeadsFlash    = 32;
     static constexpr int64_t kIdxHeadsFlash = 8;
+    static constexpr int64_t kStripedMaxCtx = 1LL << 20;   /* 1,048,576 tokens (65,536 pages) */
     static constexpr int64_t kIdxDim   = 128;
     static constexpr int64_t kIdxKW    = kIdxDim + kIdxHeads; /* merged [wk; weights_proj] rows */
     static constexpr int64_t kTopk     = 2048;
@@ -236,13 +238,19 @@ struct Sdsa {
          * 192 MiB/card at <=256K context while keeping the full 256 MiB plane at 1M context.
          * Flash 422B keeps the 64 MiB cap even under RAD_NEMO_DISTRIBUTED=1 because it only
          * uses distributed split_keys (<= 4 MiB) and row_shard (<= 64 MiB), never split_rows. */
+        const char* striped = std::getenv("RAD_NEMO_INDEX_SHARD");
+        const bool is_striped = striped && !std::strcmp(striped, "1");
         const char* dist = std::getenv("RAD_NEMO_DISTRIBUTED");
-        if (!is_flash_geom(g) &&
+        if (!is_flash_geom(g) && !is_striped &&
             ((dist && !std::strcmp(dist, "1")) || ((!dist || !*dist) && distributed_default(g))))
             return std::max<int64_t>(1, kScoreMaxBytes / row_bytes);
         const int64_t cap = std::max<int64_t>(kScoreL3Bytes, kScoreSliceAlign * row_bytes);
         const int64_t budget = std::min<int64_t>(kScoreMaxBytes, cap);
-        return std::max<int64_t>(1, budget / row_bytes);
+        const int64_t rows = std::max<int64_t>(1, budget / row_bytes);
+        /* Striped candidates and merge kernels bound each slice to kPrefillRows (256); capping
+         * plane_rows keeps score_rows, op_cu_fill (-plane_rows), and scratch buffers aligned at
+         * short contexts (< 64K) while preserving 64 rows at 256K..1M. */
+        return is_striped ? std::min<int64_t>(rows, kPrefillRows) : rows;
     }
     static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
         *cols = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -324,13 +332,23 @@ struct Sdsa {
                                  "index, and at least 256 batched tokens\n");
             return RAD_E_UNSUPPORTED;
         }
-        if ((w->striped && !nano_geo) || (w->distributed && !nano_geo && !flash_geo) ||
-            ((w->striped || w->distributed) &&
-             (g.world != 4 || g.rank < 0 || g.rank >= 4 || g.max_ctx != 262144 ||
-              !g.wire_exact))) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index shard requires Nano (n_embd %lld, "
-                                 "%lld heads, %lld idx heads); distributed requires Nano or "
-                                 "Flash 422B (%lld/%lld/%lld), exact TP4, and 262144-token "
+        if (w->striped &&
+            ((!nano_geo && !flash_geo) || g.world != 4 || g.rank < 0 || g.rank >= 4 ||
+             !g.wire_exact || sc_cols < kKvBlock || sc_cols > kStripedMaxCtx ||
+             sc_rows < 1 || sc_rows > kPrefillRows)) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard requires Nano (%lld/%lld/%lld) "
+                                 "or Flash 422B (%lld/%lld/%lld), exact TP4, and context up to "
+                                 "%lld tokens\n",
+                         (long long)kEmbd, (long long)kHeads, (long long)kIdxHeads,
+                         (long long)kEmbdFlash, (long long)kHeadsFlash,
+                         (long long)kIdxHeadsFlash, (long long)kStripedMaxCtx);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (w->distributed &&
+            ((!nano_geo && !flash_geo) || g.world != 4 || g.rank < 0 || g.rank >= 4 ||
+             g.max_ctx != 262144 || !g.wire_exact)) {
+            std::fprintf(stderr, "mistrallarge5: TP4 distributed requires Nano (%lld/%lld/%lld) "
+                                 "or Flash 422B (%lld/%lld/%lld), exact TP4, and 262144-token "
                                  "context\n",
                          (long long)kEmbd, (long long)kHeads, (long long)kIdxHeads,
                          (long long)kEmbdFlash, (long long)kHeadsFlash,
@@ -527,10 +545,10 @@ struct Sdsa {
         const bool nano_geo = g.n_embd == kEmbd && heads_all == kHeads && idx_heads == kIdxHeads;
         const bool flash_geo = g.n_embd == kEmbdFlash && heads_all == kHeadsFlash &&
                                idx_heads == kIdxHeadsFlash;
-        if ((w.striped && !nano_geo) || (w.distributed && !nano_geo && !flash_geo)) {
-            std::fprintf(stderr, "mistrallarge5: TP4 index shard requires four index heads on "
-                                 "every layer (including MTP); distributed requires Nano's four "
-                                 "or Flash's eight\n");
+        if ((w.striped || w.distributed) && !nano_geo && !flash_geo) {
+            std::fprintf(stderr, "mistrallarge5: TP4 index shard and distributed modes require "
+                                 "Nano's four or Flash's eight index heads on every layer "
+                                 "(including MTP)\n");
             return RAD_E_UNSUPPORTED;
         }
         const bool shared_core_ok = cfg.fp8_kv || cfg.kv_bits == 4 || cfg.kv_bits == 6;
@@ -782,6 +800,8 @@ struct Sdsa {
             }
             if (prune) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(pos_pruned)));
+                if (prune_fused_gate)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_candidates, RAD_BUFS(gate_pruned)));
                 if (w.distributed) RAD_ARCH_TRY(rad_op_reads(b, op_merge, RAD_BUFS(pos_pruned)));
             }
         }
@@ -814,7 +834,7 @@ struct Sdsa {
         if (prune) {
             if (op_score) RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(pos_pruned)));
             RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(pos_pruned)));
-            if (prune_fused_gate)
+            if (prune_fused_gate && op_score)
                 RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(gate_pruned)));
         }
         op_gather_slots = op_gather_len = 0;
@@ -1060,6 +1080,10 @@ struct Sdsa {
         }
         if (T > score_rows && S > 1 && (!op_cu_fill || !op_cu_add0 || !op_cu_add || S > g.max_seqs)) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: multi-sequence chunking exceeds declared max_seqs");
+            return;
+        }
+        if ((w.striped || w.distributed) && S > g.max_seqs) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: TP4 index selection exceeds declared max_seqs");
             return;
         }
 
@@ -1414,6 +1438,10 @@ struct Sdsa {
         }
         if (ib->stream) {
             rad_step_fail(ctx, "mistrallarge5 sdsa: the indexer KV group does not stream");
+            return;
+        }
+        if ((w.striped || w.distributed) && S > g.max_seqs) {
+            rad_step_fail(ctx, "mistrallarge5 sdsa: TP4 index selection exceeds declared max_seqs");
             return;
         }
         const bool take_all = (live_cols <= kTopk);
