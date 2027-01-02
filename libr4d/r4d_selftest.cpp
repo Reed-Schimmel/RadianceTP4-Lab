@@ -33897,6 +33897,155 @@ static void kv_resolve_case(const Plugin& pl) {
            fmt("rc=%d sel0=%d", rc2, got[0]));
     }
 
+    /* Parallel free-slot scan across multiple 1024-chunks on a non-multiple-of-4 ring (4098
+     * slots, exercising the int4 free-count tail at 4096..4097 and 388 B i6r row copies). */
+    {
+        const int64_t M = 2, blocks = 12000, slots = 4098, pitch = 320, bbytes = 388;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            const bool is_free = (s >= 3400 && s < 4000) || (s >= 0 && s < 50) || s >= 4096;
+            if (!is_free) {
+                const int64_t b = 5000 + s;
+                c.sblk[(size_t)s] = (int32_t)b;
+                c.res[(size_t)b] = (int32_t)s;
+                c.sst[(size_t)(s * 2 + 1)] = (int32_t)(1 + (s % 3));
+                put(c, s, b);
+            }
+        }
+        c.ctl[1] = 200;
+        std::vector<int32_t> sel((size_t)(M * pitch), -1), ns = { 310, 310 };
+        for (int64_t i = 0; i < 310; ++i) {
+            sel[(size_t)i] = (int32_t)(10000 + i);
+            sel[(size_t)(pitch + i)] = (int32_t)(10310 + i);
+        }
+        run("kv_resolve parallel free-slot scan across chunks (non-mod-4, 388 B)", c, { sel }, { ns });
+    }
+
+    /* Mixed free-slot to CLOCK transition mid-chunk: 350 free slots at 2500..2849 (last free slot
+     * lands mid-chunk from hand=100), 900 misses -> 350 free placements then 550 CLOCK evictions
+     * starting at slot 2850 (never skipping 2850..3171). */
+    {
+        const int64_t M = 2, blocks = 12000, slots = 4098, pitch = 460, bbytes = 260;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            if (s >= 2500 && s < 2850) continue;
+            const int64_t b = 5000 + s;
+            c.sblk[(size_t)s] = (int32_t)b;
+            c.res[(size_t)b] = (int32_t)s;
+            c.sst[(size_t)(s * 2 + 1)] = (int32_t)(s % 4);
+            put(c, s, b);
+        }
+        c.ctl[1] = 100;
+        std::vector<int32_t> sel((size_t)(M * pitch), -1), ns = { 450, 450 };
+        for (int64_t i = 0; i < 450; ++i) {
+            sel[(size_t)i] = (int32_t)(10000 + i);
+            sel[(size_t)(pitch + i)] = (int32_t)(10450 + i);
+        }
+        run("kv_resolve mixed free-slot to CLOCK mid-chunk handoff (260 B)", c, { sel }, { ns });
+    }
+
+    /* Mixed identity, stolen-identity, free-slot and CLOCK across two launches: earlier non-identity
+     * misses (< slots, own slot occupied) steal free slots 1005..1006 from hand=1000 before later
+     * misses 1005..1006 arrive, forcing them to fall back to free-slot/CLOCK while 1500..1501 and
+     * tail slot 2049 still take identity. */
+    {
+        const int64_t M = 2, blocks = 8000, slots = 2050, pitch = 128, bbytes = 16;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            const bool is_free = (s >= 10 && s <= 12) || (s >= 1005 && s <= 1007) ||
+                                 (s >= 1500 && s <= 1501) || s == 2049;
+            if (!is_free) {
+                const int64_t b = 4000 + s;
+                c.sblk[(size_t)s] = (int32_t)b;
+                c.res[(size_t)b] = (int32_t)s;
+                c.sst[(size_t)(s * 2 + 1)] = (int32_t)(s % 4);
+                put(c, s, b);
+            }
+        }
+        c.ctl[1] = 1000;
+        std::vector<int32_t> sel1((size_t)(M * pitch), -1), ns1 = { 111, 100 };
+        const int32_t prefix[] = { 10, 11, 12, 50, 51, 52, 1005, 1006, 1500, 1501, 2049 };
+        for (int64_t i = 0; i < 11; ++i) sel1[(size_t)i] = prefix[i];
+        for (int64_t i = 0; i < 100; ++i) {
+            sel1[(size_t)(11 + i)] = (int32_t)(3000 + i);
+            sel1[(size_t)(pitch + i)] = (int32_t)(3100 + i);
+        }
+        std::vector<int32_t> sel2((size_t)(M * pitch), -1), ns2 = { 64, 64 };
+        for (int64_t i = 0; i < 64; ++i) {
+            sel2[(size_t)i] = (int32_t)(3000 + i);              /* hits from call 1 */
+            sel2[(size_t)(pitch + i)] = (int32_t)(7000 + i);    /* fresh misses -> CLOCK */
+        }
+        run("kv_resolve mixed identity, stolen-identity, free and CLOCK", c,
+            { sel1, sel2 }, { ns1, ns2 });
+    }
+
+    /* Alternating checkerboard identity / non-identity misses on a 1500-slot ring. */
+    {
+        const int64_t M = 2, blocks = 4000, slots = 1500, pitch = 400, bbytes = 8;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            if ((s & 1) == 0) continue;
+            const int64_t b = 2200 + s;
+            c.sblk[(size_t)s] = (int32_t)b;
+            c.res[(size_t)b] = (int32_t)s;
+            c.sst[(size_t)(s * 2 + 1)] = (int32_t)(1 + (s % 3));
+            put(c, s, b);
+        }
+        c.ctl[1] = 700;
+        std::vector<int32_t> sel((size_t)(M * pitch), -1), ns = { 400, 300 };
+        for (int64_t i = 0; i < 400; ++i) sel[(size_t)i] = (int32_t)i;
+        for (int64_t i = 0; i < 200; ++i) sel[(size_t)(pitch + i)] = (int32_t)(400 + i);
+        for (int64_t i = 0; i < 100; ++i) sel[(size_t)(pitch + 200 + i)] = (int32_t)(2000 + i);
+        run("kv_resolve alternating checkerboard identity and non-identity", c, { sel }, { ns });
+    }
+
+    /* Multi-chunk overflow (slots = 1500 > 1024): 1499 hits stamp every slot except cold slot
+     * 1400; two misses arrive, placing the first in 1400 and overflowing on the second with exact
+     * hand == 1401 and ctl[3] == 1. */
+    {
+        const int64_t M = 2, blocks = 4000, slots = 1500, pitch = 800, bbytes = 8;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            const int64_t b = s;
+            c.sblk[(size_t)s] = (int32_t)b;
+            c.res[(size_t)b] = (int32_t)s;
+            c.sst[(size_t)(s * 2 + 1)] = s == 1400 ? 0 : (int32_t)(1 + (s % 3));
+            put(c, s, b);
+        }
+        std::vector<int32_t> sel((size_t)(M * pitch), -1), ns = { 750, 751 };
+        int64_t pos = 0;
+        for (int64_t s = 0; s < slots; ++s) {
+            if (s == 1400) continue;
+            const int64_t row = pos < 750 ? 0 : 1;
+            const int64_t col = pos < 750 ? pos : (pos - 750);
+            sel[(size_t)(row * pitch + col)] = (int32_t)s;
+            ++pos;
+        }
+        sel[(size_t)(pitch + 749)] = 2000;
+        sel[(size_t)(pitch + 750)] = 2001;
+        run("kv_resolve multi-chunk overflow preserves exact hand (slots=1500)", c, { sel }, { ns });
+    }
+
+    /* Production warm_prune shape: 322,638-slot non-mod-4 ring with 4,096 freed slots far from
+     * hand plus 2 tail free slots and 4,373 misses (free-slot scan + CLOCK transition). */
+    {
+        const int64_t M = 4, blocks = 340000, slots = 322638, pitch = 1100, bbytes = 8;
+        State c; seed(c, M, blocks, slots, pitch, bbytes);
+        for (int64_t s = 0; s < slots; ++s) {
+            if ((s >= 250000 && s < 254096) || s >= 322636) continue;
+            c.sblk[(size_t)s] = (int32_t)s;
+            c.res[(size_t)s] = (int32_t)s;
+            c.sst[(size_t)(s * 2 + 1)] = (int32_t)(1 + (s % 3));
+        }
+        c.ctl[1] = 0;
+        std::vector<int32_t> sel((size_t)(M * pitch), -1), ns = { 1094, 1093, 1093, 1093 };
+        int64_t next_b = 330000;
+        for (int64_t q = 0; q < M; ++q)
+            for (int64_t i = 0; i < ns[(size_t)q]; ++i)
+                sel[(size_t)(q * pitch + i)] = (int32_t)(next_b++);
+        run("kv_resolve warm_prune 322,638-slot ring (4098 free + 275 CLOCK)", c, { sel }, { ns });
+    }
+
 }
 
 static void sample_topk_slices_case(const Plugin& pl) {

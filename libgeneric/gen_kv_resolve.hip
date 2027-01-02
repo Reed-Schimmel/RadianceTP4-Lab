@@ -114,6 +114,17 @@ static int kv_claim_cap(long long M, long long pitch, int* room_out) {
 __device__ __forceinline__ int kv_heat_up(int h) { return h < 0 ? 1 : (h < 3 ? h + 1 : 3); }
 __device__ __forceinline__ int kv_heat_down(int h) { return h > 0 ? (h >> 1) : 0; }
 
+/* Identity eligibility (step 4): the block's id fits the ring and its own slot is neither stamped
+ * by this call nor occupied by another block. */
+__device__ __forceinline__ bool kv_is_ident_eligible(
+    int b, int slots, int epoch, int sst_ld,
+    const int32_t* slot_block, const int32_t* slot_state) {
+    if (b >= slots) return false;
+    if (slot_state[(size_t)b * sst_ld] == epoch) return false;
+    const int sb = slot_block[b];
+    return sb < 0 || sb == b;
+}
+
 /* Sort `n` distinct claim ids ascending, padded to a power of two with INT32_MAX. The caller's
  * buffer: LDS for the claim list, the row's scratch for a launch wider than it. */
 __device__ __forceinline__ void kv_sort_claims(int* list, int n, int tid) {
@@ -147,7 +158,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     int M, int blocks, int slots, int pitch, int bbytes, int sst_ld, int cap, int ecache) {
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
-    __shared__ int s_free, s_hand, s_stop, s_has_ident, s_ovf_flag;
+    __shared__ int s_free, s_hand, s_stop, s_ovf_flag;
+    __shared__ int s_kid_end, s_run_ident, s_run_end, s_stop_all;
     __shared__ int s_cnt[kThreads], s_off[kThreads];
     /* The claim list, `cap` ids of dynamic LDS (kv_claim_cap), in LDS because the sort reads every
      * element from every thread; the placed miss list stays in the row's scratch. The entry cache
@@ -325,10 +337,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     /* ---- 3b. how many slots are free ---- */
     /* Free slots are taken before any resident block is evicted (step 4). One coalesced pass over
      * the slot maps counts them, so a full ring goes straight to CLOCK instead of scanning a turn
-     * per miss. A slot this call stamped is not free: it is the call's own. */
+     * per miss. A slot this call stamped is not free: it is the call's own. Vectorise the 4-wide
+     * prefix for any 16-byte-aligned ring (even non-multiple-of-4 depths like 322,638) and handle
+     * the <= 3 trailing slots in parallel. */
     if (claims > 0) {
         int nf = 0;
-        if ((slots & 3) == 0 && ((uintptr_t)slot_block & 15u) == 0) {
+        if (((uintptr_t)slot_block & 15u) == 0) {
             const int4* const sb4 = (const int4*)slot_block;
             const int n4 = slots >> 2;
             for (int i = tid; i < n4; i += kThreads) {
@@ -341,11 +355,16 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                     if (v.w < 0 && slot_state[(size_t)(s0 + 3) * sst_ld] != epoch) ++nf;
                 }
             }
+            const int tail_s = (n4 << 2) + tid;
+            if (tail_s < slots && slot_block[tail_s] < 0 &&
+                slot_state[(size_t)tail_s * sst_ld] != epoch)
+                ++nf;
         } else {
             for (int s = tid; s < slots; s += kThreads)
                 if (slot_block[s] < 0 && slot_state[(size_t)s * sst_ld] != epoch) ++nf;
         }
-        if (nf != 0) atomicAdd(&s_free, nf);
+        const uint32_t wf = gen_wave_prefix_u32((uint32_t)nf, tid & 31);
+        if ((tid & 31) == 31 && wf != 0) atomicAdd(&s_free, (int)wf);
     }
     __syncthreads();
 
@@ -356,193 +375,277 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * then CLOCK) is unchanged. The free scan changes nothing when it finds nothing, and
      * `free_left` (step 3b) only falls during the call, so a full ring pays the count once.
      *
-     * Full-ring parallel CLOCK: when `s_free == 0` and no miss qualifies for identity placement
-     * (the steady-state over-ring hot path), all 1,024 threads evaluate `chunk = min(1024, slots)`
-     * consecutive slots from `hand` in parallel, prefix-sum immediate victims, find the exact
-     * serial stop position, and update maps/heat in parallel. Exact bit-for-bit match to the
-     * serial CLOCK loop below. */
-    if (claims > 0 && s_free == 0) {
-        if (tid == 0) s_has_ident = 0;
-        __syncthreads();
+     * Unified 1,024-thread parallel placement (bit-identical to libref/ref_kvstream.cpp across
+     * all regimes — cold identity fill, selective-eviction `s_free > 0`, mixed free+CLOCK, and
+     * full-ring CLOCK):
+     *   - Because `miss_block` is strictly ascending, all misses with `b < slots` form a prefix
+     *     `[0, k_id_end)`. Any miss at or past `k_id_end` can never take identity placement.
+     *   - Partition the remaining misses into maximal contiguous runs of currently identity-
+     *     eligible misses vs non-identity misses.
+     *   - Identity run: every miss takes its own distinct slot `b` in parallel, decrementing
+     *     `s_free` for previously free slots and leaving `s_hand` untouched.
+     *   - Non-identity run (no miss in the run can become identity-eligible during the run, since
+     *     placements never free or un-stamp a slot):
+     *       1) While `s_free > 0`, all 1,024 threads scan `chunk = min(1024, slots)` consecutive
+     *          slots from `s_hand` for free unstamped slots, prefix-sum, place up to `rem` misses,
+     *          and advance `s_hand` either to `hand + chunk` (when staying in the free scan) or
+     *          to `hand + stop + 1` (the exact slot after the last victim taken, when finishing
+     *          the run or transitioning into CLOCK as `s_free` hits 0).
+     *       2) Once `s_free == 0`, all 1,024 threads run parallel CLOCK over `chunk` slots from
+     *          `s_hand`, halving heat counters and placing cold victims in exact serial order. */
+    if (claims > 0) {
         const int nmiss = s_nmiss;
-        int ident_hit = 0;
-        for (int k = tid; k < nmiss; k += kThreads) {
-            const int b = miss_block[k];
-            if (b < slots && slot_state[(size_t)b * sst_ld] != epoch &&
-                (slot_block[b] < 0 || slot_block[b] == b)) {
-                ident_hit = 1;
-                break;
-            }
-        }
-        if (ident_hit) atomicExch(&s_has_ident, 1);
-        __syncthreads();
-    }
-
-    if (claims > 0 && s_free == 0 && s_has_ident == 0) {
         if (tid == 0) {
             int h = ctl[1];
+            /* A hand outside the ring is a state fault libref refuses; start at 0 rather than
+             * address outside it. */
             if (h < 0 || h >= slots) h = 0;
             s_hand = h;
             s_placed = 0;
             s_ovf_flag = s_overflow ? 1 : 0;
+            s_stop_all = 0;
+            /* Binary search for the first miss with b >= slots. */
+            int lo = 0, hi = nmiss;
+            while (lo < hi) {
+                const int mid = lo + ((hi - lo) >> 1);
+                if (miss_block[mid] < slots) lo = mid + 1;
+                else hi = mid;
+            }
+            s_kid_end = lo;
         }
         __syncthreads();
-        const int nmiss = s_nmiss;
+
+        const int k_id_end = s_kid_end;
         const int chunk = slots < kThreads ? slots : kThreads;
-        const long long max_scan = 3LL * slots;
         const int lane_p = tid & 31;
         const int warp_p = tid >> 5;
-        long long since_vic = 0;
-        while (s_placed < nmiss) {
-            const int hand = s_hand;
-            const int placed_base = s_placed;
-            const int rem = nmiss - placed_base;
-            int s = -1, ep = 0, ht = 0, old = -1;
-            int is_vic = 0;
-            if (tid < chunk) {
-                s = hand + tid;
-                if (s >= slots) s -= slots;
-                const size_t st_off = (size_t)s * sst_ld;
-                ep = slot_state[st_off];
-                if (ep != epoch) {
-                    old = slot_block[s];
-                    ht = slot_state[st_off + 1];
-                    if (!(old >= 0 && old < blocks && ht > 0)) is_vic = 1;
-                }
-            }
-            const int wv = (int)gen_wave_prefix_u32((uint32_t)is_vic, lane_p);
-            if (lane_p == 31) s_cnt[warp_p] = wv;
-            __syncthreads();
-            if (warp_p == 0)
-                s_off[lane_p] = (int)gen_wave_prefix_u32((uint32_t)s_cnt[lane_p], lane_p);
-            __syncthreads();
-            const int incl = (warp_p > 0 ? s_off[warp_p - 1] : 0) + wv;
-            const int total_vic = s_off[31];
-            const int rank = incl - is_vic;
+        const long long max_scan = 3LL * slots;
 
-            if (total_vic == 0) {
-                if (tid < chunk && ep != epoch && old >= 0 && old < blocks && ht > 0)
-                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
-                since_vic += chunk;
+        while (s_placed < nmiss && !s_stop_all) {
+            const int placed_cur = s_placed;
+            int want_id = 0;
+            int k_end = nmiss;
+            if (placed_cur < k_id_end) {
                 if (tid == 0) {
-                    int nh = hand + chunk;
-                    if (nh >= slots) nh -= slots;
-                    s_hand = nh;
+                    const bool first_id = kv_is_ident_eligible(
+                        miss_block[placed_cur], slots, epoch, sst_ld, slot_block, slot_state);
+                    s_run_ident = first_id ? 1 : 0;
+                    s_run_end = first_id ? k_id_end : nmiss;
                 }
+                __syncthreads();
+                want_id = s_run_ident;
+                for (int j = placed_cur + 1 + tid; j < k_id_end; j += kThreads) {
+                    const bool el = kv_is_ident_eligible(
+                        miss_block[j], slots, epoch, sst_ld, slot_block, slot_state);
+                    if ((el ? 1 : 0) != want_id) {
+                        atomicMin(&s_run_end, j);
+                        break;
+                    }
+                }
+                __syncthreads();
+                k_end = s_run_end;
+            }
+
+            if (want_id) {
+                /* ---- 4a/5a. parallel identity run ---- */
+                int used_free = 0;
+                for (int j = placed_cur + tid; j < k_end; j += kThreads) {
+                    const int b = miss_block[j];
+                    const int old = slot_block[b];
+                    if (old < 0) ++used_free;
+                    slot_block[b] = b;
+                    const size_t st_off = (size_t)b * sst_ld;
+                    slot_state[st_off] = epoch;
+                    slot_state[st_off + 1] = kv_heat_up(slot_state[st_off + 1]);
+                    res[b] = b;
+                    miss_slot[j] = b;
+                }
+                const uint32_t wu = gen_wave_prefix_u32((uint32_t)used_free, lane_p);
+                if (lane_p == 31 && wu != 0) atomicSub(&s_free, (int)wu);
+                if (tid == 0) s_placed = k_end;
                 __threadfence_block();
                 __syncthreads();
-                if (since_vic >= max_scan) {
-                    if (tid == 0) s_ovf_flag = 1;
-                    __syncthreads();
-                    break;
-                }
+                if (tid == 0 && s_free < 0) s_free = 0;
+                __syncthreads();
                 continue;
             }
 
-            if (tid == 0) s_stop = chunk - 1;
-            __syncthreads();
-            if (total_vic >= rem && is_vic && rank == rem - 1) s_stop = tid;
-            __syncthreads();
-            const int stop = s_stop;
-            const int take = total_vic < rem ? total_vic : rem;
-
-            if (tid <= stop && tid < chunk && ep != epoch) {
-                if (is_vic) {
-                    /* ---- 5. re-point both maps ---- */
-                    const int k = placed_base + rank;
-                    const int b = miss_block[k];
-                    if (old >= 0 && old < blocks) res[old] = -1;
-                    slot_block[s] = b;
-                    slot_state[(size_t)s * sst_ld] = epoch;
-                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(ht);
-                    res[b] = s;
-                    miss_slot[k] = s;
-                } else if (old >= 0 && old < blocks && ht > 0) {
-                    slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
+            /* ---- 4b/5b. non-identity run: parallel free-slot scan while s_free > 0 ---- */
+            int free_scanned = 0;
+            int hand_save = s_hand;
+            while (s_placed < k_end && s_free > 0) {
+                const int hand = s_hand;
+                const int placed_base = s_placed;
+                const int free_base = s_free;
+                const int rem = k_end - placed_base;
+                const int cur_chunk = (slots - free_scanned) < chunk ? (slots - free_scanned) : chunk;
+                int s = -1;
+                int is_vic = 0;
+                if (tid < cur_chunk) {
+                    s = hand + tid;
+                    if (s >= slots) s -= slots;
+                    if (slot_block[s] < 0 && slot_state[(size_t)s * sst_ld] != epoch) is_vic = 1;
                 }
+                const int wv = (int)gen_wave_prefix_u32((uint32_t)is_vic, lane_p);
+                if (lane_p == 31) s_cnt[warp_p] = wv;
+                __syncthreads();
+                if (warp_p == 0)
+                    s_off[lane_p] = (int)gen_wave_prefix_u32((uint32_t)s_cnt[lane_p], lane_p);
+                __syncthreads();
+                const int incl = (warp_p > 0 ? s_off[warp_p - 1] : 0) + wv;
+                const int total_vic = s_off[31];
+                const int rank = incl - is_vic;
+
+                if (total_vic == 0) {
+                    free_scanned += cur_chunk;
+                    if (free_scanned >= slots) {
+                        if (tid == 0) {
+                            s_hand = hand_save;
+                            s_free = 0;
+                        }
+                        __syncthreads();
+                        break;
+                    }
+                    if (tid == 0) {
+                        int nh = hand + cur_chunk;
+                        if (nh >= slots) nh -= slots;
+                        s_hand = nh;
+                    }
+                    __syncthreads();
+                    continue;
+                }
+
+                const int take = total_vic < rem ? total_vic : rem;
+                if (is_vic && rank == take - 1) s_stop = tid;
+                __syncthreads();
+                const int stop = s_stop;
+
+                if (is_vic && rank < take) {
+                    const int idx = placed_base + rank;
+                    const int b = miss_block[idx];
+                    const size_t st_off = (size_t)s * sst_ld;
+                    slot_block[s] = b;
+                    slot_state[st_off] = epoch;
+                    slot_state[st_off + 1] = kv_heat_up(slot_state[st_off + 1]);
+                    res[b] = s;
+                    miss_slot[idx] = s;
+                }
+
+                int after_last = hand + stop + 1;
+                if (after_last >= slots) after_last -= slots;
+                if (take < rem && free_base > take) {
+                    hand_save = after_last;
+                    free_scanned = cur_chunk - 1 - stop;
+                    if (tid == 0) {
+                        int nh = hand + cur_chunk;
+                        if (nh >= slots) nh -= slots;
+                        s_hand = nh;
+                        s_placed = placed_base + take;
+                        s_free = free_base - take;
+                    }
+                } else {
+                    hand_save = after_last;
+                    free_scanned = 0;
+                    if (tid == 0) {
+                        s_hand = after_last;
+                        s_placed = placed_base + take;
+                        s_free = free_base > take ? free_base - take : 0;
+                    }
+                }
+                __threadfence_block();
+                __syncthreads();
             }
-            since_vic = 0;
-            if (tid == 0) {
-                int nh = hand + stop + 1;
-                if (nh >= slots) nh -= slots;
-                s_hand = nh;
-                s_placed = placed_base + take;
+
+            /* ---- 4c/5c. non-identity run: parallel CLOCK once s_free == 0 ---- */
+            long long since_vic = 0;
+            while (s_placed < k_end) {
+                const int hand = s_hand;
+                const int placed_base = s_placed;
+                const int rem = k_end - placed_base;
+                const long long scan_left = max_scan - since_vic;
+                const int cur_chunk = scan_left < (long long)chunk ? (int)scan_left : chunk;
+                int s = -1, ep = 0, ht = 0, old = -1;
+                int is_vic = 0;
+                if (tid < cur_chunk) {
+                    s = hand + tid;
+                    if (s >= slots) s -= slots;
+                    const size_t st_off = (size_t)s * sst_ld;
+                    ep = slot_state[st_off];
+                    if (ep != epoch) {
+                        old = slot_block[s];
+                        ht = slot_state[st_off + 1];
+                        if (!(old >= 0 && old < blocks && ht > 0)) is_vic = 1;
+                    }
+                }
+                const int wv = (int)gen_wave_prefix_u32((uint32_t)is_vic, lane_p);
+                if (lane_p == 31) s_cnt[warp_p] = wv;
+                __syncthreads();
+                if (warp_p == 0)
+                    s_off[lane_p] = (int)gen_wave_prefix_u32((uint32_t)s_cnt[lane_p], lane_p);
+                __syncthreads();
+                const int incl = (warp_p > 0 ? s_off[warp_p - 1] : 0) + wv;
+                const int total_vic = s_off[31];
+                const int rank = incl - is_vic;
+
+                if (total_vic == 0) {
+                    if (tid < cur_chunk && ep != epoch && old >= 0 && old < blocks && ht > 0)
+                        slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
+                    since_vic += cur_chunk;
+                    if (tid == 0) {
+                        int nh = hand + cur_chunk;
+                        if (nh >= slots) nh -= slots;
+                        s_hand = nh;
+                    }
+                    __threadfence_block();
+                    __syncthreads();
+                    if (since_vic >= max_scan) {
+                        if (tid == 0) {
+                            s_ovf_flag = 1;
+                            s_stop_all = 1;
+                        }
+                        __syncthreads();
+                        break;
+                    }
+                    continue;
+                }
+
+                const int take = total_vic < rem ? total_vic : rem;
+                if (is_vic && rank == take - 1) s_stop = tid;
+                __syncthreads();
+                const int last_vic = s_stop;
+                const int stop = total_vic >= rem ? last_vic : (cur_chunk - 1);
+
+                if (tid <= stop && tid < cur_chunk && ep != epoch) {
+                    if (is_vic) {
+                        const int idx = placed_base + rank;
+                        const int b = miss_block[idx];
+                        if (old >= 0 && old < blocks) res[old] = -1;
+                        slot_block[s] = b;
+                        slot_state[(size_t)s * sst_ld] = epoch;
+                        slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(ht);
+                        res[b] = s;
+                        miss_slot[idx] = s;
+                    } else if (old >= 0 && old < blocks && ht > 0) {
+                        slot_state[(size_t)s * sst_ld + 1] = kv_heat_down(ht);
+                    }
+                }
+                since_vic = (total_vic < rem) ? (long long)(cur_chunk - 1 - last_vic) : 0;
+                if (tid == 0) {
+                    int nh = hand + stop + 1;
+                    if (nh >= slots) nh -= slots;
+                    s_hand = nh;
+                    s_placed = placed_base + take;
+                }
+                __threadfence_block();
+                __syncthreads();
             }
-            __threadfence_block();
-            __syncthreads();
         }
+
         if (tid == 0) {
             ctl[1] = s_hand;
             ctl[2] = s_placed;
             if (s_ovf_flag) ctl[3] = 1;
         }
-    } else if (tid == 0 && claims > 0) {
-        int hand = ctl[1];
-        /* A hand outside the ring is a state fault libref refuses; start at 0 rather than address
-         * outside it. */
-        if (hand < 0 || hand >= slots) hand = 0;
-        int placed = 0;
-        bool overflow = s_overflow;
-        int free_left = s_free;
-        const int nmiss = s_nmiss;
-        for (int k = 0; k < nmiss; ++k) {
-            const int b = miss_block[k];
-            int victim = -1;
-            /* Identity, if the id fits and the slot is free or already holds it. */
-            if (b < slots) {
-                const int want = b;
-                if (slot_state[(size_t)want * sst_ld] != epoch &&
-                    (slot_block[want] < 0 || slot_block[want] == b))
-                    victim = want;
-            }
-            /* Free slots first, in CLOCK's hand order; a slot stamped this call is never taken. */
-            if (victim < 0 && free_left > 0) {
-                int h = hand;
-                for (int scanned = 0; scanned < slots; ++scanned) {
-                    const int s = h;
-                    h = h + 1 == slots ? 0 : h + 1;
-                    if (slot_state[(size_t)s * sst_ld] == epoch) continue;  /* used by this call */
-                    if (slot_block[s] >= 0) continue;                       /* holds a block */
-                    victim = s;
-                    hand = h;
-                    break;
-                }
-                if (victim < 0) free_left = 0;
-            }
-            if (victim < 0) {
-                const long long max_scan = 3LL * slots;
-                for (long long scanned = 0; scanned < max_scan; ++scanned) {
-                    const int s = hand;
-                    hand = hand + 1 == slots ? 0 : hand + 1;
-                    const size_t st_off = (size_t)s * sst_ld;
-                    if (slot_state[st_off] == epoch) continue;               /* used by this call */
-                    const int old = slot_block[s];
-                    const int s_ht = slot_state[st_off + 1];
-                    if (old >= 0 && old < blocks && s_ht > 0) {              /* second chance */
-                        slot_state[st_off + 1] = kv_heat_down(s_ht);
-                        continue;
-                    }
-                    victim = s;
-                    break;
-                }
-            }
-            if (victim < 0) { overflow = true; break; }
-            /* ---- 5. re-point both maps ---- */
-            const int s = victim;
-            const int old = slot_block[s];
-            if (old < 0 && free_left > 0) --free_left;   /* a free slot the sweep just filled */
-            if (old >= 0 && old < blocks) res[old] = -1;
-            slot_block[s] = b;
-            slot_state[(size_t)s * sst_ld] = epoch;
-            slot_state[(size_t)s * sst_ld + 1] = kv_heat_up(slot_state[(size_t)s * sst_ld + 1]);
-            res[b] = s;
-            miss_slot[k] = s;
-            ++placed;
-        }
-        ctl[1] = hand;
-        ctl[2] = placed;
-        if (overflow) ctl[3] = 1;
-        s_placed = placed;
     }
     __syncthreads();
 
